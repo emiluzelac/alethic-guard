@@ -285,6 +285,28 @@ fn test_only_one_concurrent_redemption_succeeds() {
 }
 
 #[test]
+fn an_abandoned_redemption_is_recorded_as_failed_and_an_unredeemed_one_changes_nothing() {
+    let (mut registry, _, action, decision) = setup();
+    let nonce = registry.issue_grant(&action, &decision, 300001, 0).unwrap();
+    // The gateway reports failure for a permit whose redemption was refused.
+    assert!(registry.finish(nonce, 300001, Outcome::Failed).is_err());
+    let before = registry
+        .observation_page(action.workload_id, 0)
+        .unwrap()
+        .len();
+
+    // The redemption was applied after the gateway stopped waiting for it.
+    registry.redeem_grant(nonce, &action, 300001, 1).unwrap();
+    registry.finish(nonce, 300001, Outcome::Failed).unwrap();
+    let events = registry.observation_page(action.workload_id, 0).unwrap();
+    let types: Vec<_> = events[before..]
+        .iter()
+        .map(|row| row.event_type.as_str())
+        .collect();
+    assert_eq!(types, ["EFFECT_STARTED", "EFFECT_FAILED"]);
+}
+
+#[test]
 fn test_evidence_separates_governance_effect_and_observer() {
     let (mut registry, _, action, decision) = setup();
     let nonce = registry.issue_grant(&action, &decision, 300001, 0).unwrap();

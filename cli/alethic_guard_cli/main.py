@@ -125,7 +125,7 @@ def main(argv: list[str] | None = None) -> int:
     enroll.add_argument("--input", help="approved raw input image filename")
     for verb in (
         "start", "status", "verify", "pause", "resume", "cutoff", "contain",
-        "terminate", "emergency-terminate", "release",
+        "terminate", "emergency-terminate", "release", "remove",
     ):
         workload.add_parser(verb).add_argument("id", type=uuid.UUID)
     for verb in ("effect-status", "reconcile-receipt"):

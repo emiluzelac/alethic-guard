@@ -7,6 +7,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from alethic import Kernel, SqliteStore, SymbolicValidator, ValidationResult
+# Private, and safe only because the kernel version is pinned exactly.
+from alethic.sqlite_store import _row_to_rec
 
 
 @dataclass(frozen=True)
@@ -124,9 +126,44 @@ class GuardPolicyValidator:
         )
 
 
+class _TraceRecords:
+    """One decision's view of the store: only that decision's own records.
+
+    The kernel reads whole slots before every decision and keeps the records
+    of the current trace. Each Guard decision has a fresh trace and nothing
+    here is persistent-scope, so the rest of the table can never change the
+    outcome; reading it made every decision slower as the store grew, without
+    limit. This asks SQLite for the trace's rows (indexed) in append order.
+    Everything else goes to the real store.
+    """
+
+    def __init__(self, store: SqliteStore, trace_id: str):
+        self._store = store
+        self._trace_id = trace_id
+
+    def list_slot(self, slot):
+        return self._store.list_trace(slot, self._trace_id)
+
+    def __getattr__(self, name):
+        return getattr(self._store, name)
+
+
+class _Store(SqliteStore):
+    def list_trace(self, slot, trace_id):
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM records WHERE trace_id=? AND slot=? ORDER BY rowid",
+                (trace_id, slot),
+            ).fetchall()
+            records = [_row_to_rec(row) for row in rows]
+            for record in records:
+                self._check_ttl(record)
+            return records
+
+
 class AlethicAdapter:
     def __init__(self, store_path: Path):
-        self.store = SqliteStore(str(store_path))
+        self.store = _Store(str(store_path))
 
     def evaluate_action(
         self, action: NormalizedAction, snapshot: PolicySnapshot | None
@@ -137,7 +174,7 @@ class AlethicAdapter:
         # either way.
         trace_id = str(uuid4())
         kernel = Kernel(
-            store=self.store,
+            store=_TraceRecords(self.store, trace_id),
             action_validators=[SymbolicValidator(), GuardPolicyValidator(snapshot)],
         )
         payload = asdict(action)
@@ -148,8 +185,8 @@ class AlethicAdapter:
             return GovernanceDecision(False, trace_id, decision.code, proposal.id)
 
         matches = [
-            record for record in self.store.list_slot("actions")
-            if record.prov.trace_id == trace_id and record.mode == "COMMIT"
+            record for record in self.store.list_trace("actions", trace_id)
+            if record.mode == "COMMIT"
         ]
         if len(matches) == 1 and len(matches[0].evidence_refs) == 1:
             record = matches[0]

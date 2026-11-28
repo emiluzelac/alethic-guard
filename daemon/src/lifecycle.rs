@@ -228,6 +228,36 @@ impl Registry {
         Ok(())
     }
 
+    /// Forget a released workload. Its journal stays: events are append-only
+    /// and are still exported by workload ID.
+    pub fn remove(&mut self, id: Uuid) -> GuardResult<()> {
+        let item = self.get(id)?.ok_or("unmanaged workload")?;
+        if item.mode != Mode::Ready {
+            return Err("remove requires a released workload".into());
+        }
+        let txn = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        evidence::append(
+            &txn,
+            &item,
+            EventFields {
+                event_type: "WORKLOAD_REMOVED",
+                observer: "guardd",
+                assurance: "HOST_VERIFIED",
+                request_id: None,
+                decision_id: None,
+                result: "VERIFIED",
+            },
+        )?;
+        txn.execute("DELETE FROM grants WHERE workload=?1", [id.to_string()])?;
+        if txn.execute("DELETE FROM workloads WHERE id=?1", [id.to_string()])? != 1 {
+            return Err("enrollment disappeared".into());
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
     pub fn all(&self) -> GuardResult<Vec<Workload>> {
         let mut query = self.conn.prepare("SELECT record FROM workloads")?;
         let raw = query.query_map([], |row| row.get::<_, String>(0))?;
@@ -432,7 +462,7 @@ impl<'a, H: Hypervisor> Lifecycle<'a, H> {
         if let Err(error) = start {
             // Preserve the failure and persist the containment transition even
             // when startup reached only part of the hypervisor operation.
-            let report = self.contain(id, true);
+            let report = self.contain_because(id, "START_FAILED");
             if let Ok(mut report) = report {
                 if report.shutdown == Observation::Verified
                     && report.broker_cutoff == Observation::Verified
@@ -472,7 +502,7 @@ impl<'a, H: Hypervisor> Lifecycle<'a, H> {
         let item = self.known(id)?;
         let observed = self.observe_guest(&item);
         if observed != Observation::Verified {
-            self.contain(id, true)?;
+            self.contain_because(id, "BOUNDARY_UNVERIFIED")?;
         }
         Ok(observed)
     }
@@ -483,7 +513,7 @@ impl<'a, H: Hypervisor> Lifecycle<'a, H> {
             return Err("workload is not admitted".into());
         }
         if self.vm.state(id).ok() != Some(VmState::Running) || self.verify_active(&item).is_err() {
-            self.contain(id, true)?;
+            self.contain_because(id, "BOUNDARY_UNVERIFIED")?;
             return Err("live guest boundary could not be verified".into());
         }
         Ok(())
@@ -498,7 +528,7 @@ impl<'a, H: Hypervisor> Lifecycle<'a, H> {
         item.revoke()?;
         self.registry.save(&item)?;
         if self.vm.suspend(id).is_err() || self.vm.state(id).ok() != Some(VmState::Paused) {
-            self.contain(id, true)?;
+            self.contain_because(id, "PAUSE_UNVERIFIED")?;
             return Err("unable to verify the pause".into());
         }
         Ok(item)
@@ -518,11 +548,11 @@ impl<'a, H: Hypervisor> Lifecycle<'a, H> {
             return Err("resume requires a verified paused workload".into());
         }
         if self.vm.state(id).ok() != Some(VmState::Paused) || self.verify_active(&item).is_err() {
-            self.contain(id, true)?;
+            self.contain_because(id, "RESUME_UNVERIFIED")?;
             return Err("unable to verify the paused domain".into());
         }
         if let Err(error) = validate_artifacts(&item) {
-            self.contain(id, true)?;
+            self.contain_because(id, "ARTIFACTS_CHANGED")?;
             return Err(error);
         }
         item.mode = Mode::Starting;
@@ -530,17 +560,38 @@ impl<'a, H: Hypervisor> Lifecycle<'a, H> {
         if self.guest_mutation(id, || self.vm.resume(id)).is_err()
             || self.vm.state(id).ok() != Some(VmState::Running)
         {
-            self.contain(id, true)?;
+            self.contain_because(id, "RESUME_UNVERIFIED")?;
             return Err("unable to verify the resumed domain".into());
         }
         item.mode = Mode::Running;
         if let Err(error) = self.registry.save(&item) {
-            if let Err(cleanup) = self.contain(id, true) {
+            if let Err(cleanup) = self.contain_because(id, "RECORD_FAILED") {
                 eprintln!("resumed VM containment for {id}: {cleanup}");
             }
             return Err(error);
         }
         Ok(item)
+    }
+
+    /// Contain and terminate a workload that no operator asked to contain,
+    /// and journal why. The operator's own contain and terminate requests are
+    /// journaled by their caller; without this, a VM that Guard stopped by
+    /// itself left no record of the stop or its cause.
+    pub fn contain_because(&mut self, id: Uuid, reason: &str) -> GuardResult<ContainmentReport> {
+        let report = self.contain(id, true);
+        let outcome = match &report {
+            Ok(report) if report.broker_cutoff == Observation::Verified => report.shutdown.as_str(),
+            _ => "UNKNOWN",
+        };
+        // The containment stands whether or not its record could be written.
+        if let Err(error) = self.registry.record_host_observation(
+            id,
+            "AUTOMATIC_CONTAINMENT",
+            &format!("{reason}:{outcome}"),
+        ) {
+            eprintln!("automatic containment record for {id} ({reason}): {error}");
+        }
+        report
     }
 
     pub fn contain(&mut self, id: Uuid, terminate: bool) -> GuardResult<ContainmentReport> {
@@ -622,6 +673,14 @@ impl<'a, H: Hypervisor> Lifecycle<'a, H> {
         Ok(item)
     }
 
+    pub fn verify_removable(&self, id: Uuid) -> GuardResult<Workload> {
+        let item = self.known(id)?;
+        if item.mode != Mode::Ready || !self.vm.verify_absent(id)? {
+            return Err("remove requires a released workload with no VM".into());
+        }
+        Ok(item)
+    }
+
     pub fn complete_release(&mut self, mut item: Workload) -> GuardResult<Workload> {
         item.mode = Mode::Ready;
         item.overlay = None;
@@ -638,7 +697,13 @@ impl<'a, H: Hypervisor> Lifecycle<'a, H> {
             let id = item.enrollment.id;
             let result = (|| -> GuardResult<()> {
                 if item.mode != Mode::Ready || !self.vm.verify_absent(id)? {
-                    let result = self.contain(id, true)?;
+                    // A workload already contained or terminated is contained
+                    // again on every start; only a new containment is news.
+                    let result = if matches!(item.mode, Mode::Contained | Mode::Terminated) {
+                        self.contain(id, true)?
+                    } else {
+                        self.contain_because(id, "STARTUP_RECONCILIATION")?
+                    };
                     if result.shutdown != Observation::Verified
                         || result.broker_cutoff != Observation::Verified
                     {

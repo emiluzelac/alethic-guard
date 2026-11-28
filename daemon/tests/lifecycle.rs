@@ -165,6 +165,62 @@ fn resume_contains_a_vm_that_disagrees_with_its_recorded_pause() {
 }
 
 #[test]
+fn a_containment_nobody_asked_for_is_journaled_with_its_cause() {
+    let mut registry = Registry::memory().unwrap();
+    let enrollment = enrolled();
+    let id = enrollment.id;
+    registry.enroll(&enrollment).unwrap();
+    let vm = FakeVm::default();
+    let mut lifecycle = Lifecycle::new(&mut registry, &vm);
+    lifecycle.start(id, launch).unwrap();
+    lifecycle.pause(id).unwrap();
+    vm.state.set(Some(VmState::Running));
+    assert!(lifecycle.resume(id).is_err());
+
+    let events = registry.observation_page(id, 0).unwrap();
+    let automatic: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_type == "AUTOMATIC_CONTAINMENT")
+        .collect();
+    assert_eq!(automatic.len(), 1);
+    assert_eq!(automatic[0].result, "RESUME_UNVERIFIED:VERIFIED");
+    assert_eq!(automatic[0].observer, "guardd");
+
+    // An operator's own containment is journaled by the request handler, not here.
+    let mut lifecycle = Lifecycle::new(&mut registry, &vm);
+    lifecycle.contain(id, true).unwrap();
+    assert_eq!(
+        registry.observation_page(id, 0).unwrap().len(),
+        events.len()
+    );
+}
+
+#[test]
+fn only_a_released_workload_can_be_removed_and_its_journal_stays() {
+    let mut registry = Registry::memory().unwrap();
+    let enrollment = enrolled();
+    let id = enrollment.id;
+    registry.enroll(&enrollment).unwrap();
+    let vm = FakeVm::default();
+    let mut lifecycle = Lifecycle::new(&mut registry, &vm);
+    lifecycle.start(id, launch).unwrap();
+    assert!(lifecycle.verify_removable(id).is_err());
+    assert!(registry.remove(id).is_err());
+
+    let mut lifecycle = Lifecycle::new(&mut registry, &vm);
+    lifecycle.contain(id, true).unwrap();
+    assert!(lifecycle.verify_removable(id).is_err());
+    lifecycle.release(id).unwrap();
+    lifecycle.verify_removable(id).unwrap();
+    registry.remove(id).unwrap();
+
+    assert!(registry.get(id).unwrap().is_none());
+    assert!(registry.remove(id).is_err());
+    let events = registry.observation_page(id, 0).unwrap();
+    assert_eq!(events.last().unwrap().event_type, "WORKLOAD_REMOVED");
+}
+
+#[test]
 fn failed_resume_artifact_validation_contains_the_paused_vm() {
     let mut registry = Registry::memory().unwrap();
     let enrollment = enrolled();

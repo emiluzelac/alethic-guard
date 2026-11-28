@@ -121,3 +121,25 @@ def test_policy_must_grant_the_operation(tmp_path: Path):
     adapter = AlethicAdapter(tmp_path / "kernel.sqlite3")
     snapshot = PolicySnapshot(proposal.policy_digest, proposal.target, frozenset({"local_read"}))
     assert not adapter.evaluate_action(proposal, snapshot).ok
+
+
+def test_a_decision_reads_only_its_own_records(tmp_path: Path, monkeypatch):
+    from alethic import SqliteStore
+
+    adapter = AlethicAdapter(tmp_path / "kernel.sqlite3")
+    first = action()
+    snapshot = PolicySnapshot(first.policy_digest, first.target, PUBLISH)
+    assert adapter.evaluate_action(first, snapshot).ok
+
+    # Whole-slot reads grow with every decision ever made; none may remain.
+    def whole_slot(self, slot):
+        raise AssertionError(f"read every record in {slot}")
+    monkeypatch.setattr(SqliteStore, "list_slot", whole_slot)
+
+    later = action()
+    decision = adapter.evaluate_action(later, snapshot)
+    assert decision.ok and decision.action_id and decision.evidence_id
+    refused = adapter.evaluate_action(replace(action(), target="https://wrong.example/test"), snapshot)
+    assert not refused.ok and refused.code == "GUARD_POLICY_DENIED"
+    # Earlier decisions are still in the store, untouched.
+    assert adapter.store.get(decision.action_id).payload["request_id"] == later.request_id
