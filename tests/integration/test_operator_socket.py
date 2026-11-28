@@ -68,12 +68,12 @@ def test_purge_sends_the_checkpoint_head_and_refuses_another_workloads(tmp_path,
 
     def daemon_call(path, request, timeout=None):
         calls.append(request)
-        return {"id": WORKLOAD, "events_removed": 7}
+        return {"id": WORKLOAD, "events_removed": 7, "controller_records_removed": None}
 
     monkeypatch.setattr(main, "daemon_call", daemon_call)
     checkpoint = tmp_path / "head.json"
     arguments = ["--socket", str(tmp_path / "operator.sock"), "evidence", "purge", WORKLOAD,
-                 "--checkpoint", str(checkpoint), "--controller-socket", str(tmp_path / "absent.sock")]
+                 "--checkpoint", str(checkpoint)]
 
     checkpoint.write_text(json.dumps({"workload_id": "another", "sequence": 7, "event_hash": "sha256:h"}))
     assert main.main(arguments) == 1 and calls == []

@@ -120,4 +120,4 @@ alethic-guard evidence verify evidence.jsonl --write-checkpoint head.json
 sudo /opt/alethic-guard/current/venv/bin/alethic-guard evidence purge WORKLOAD_ID --checkpoint head.json
 ```
 
-The daemon deletes the journal only if the workload is removed and the checkpoint names the journal's last event, which is the removal record. It then asks the controller to delete that workload's decision records. A journal is deleted whole or not at all. To rotate a long-running workload, release and remove it, export and purge, and enroll it again. The journal of an enrolled workload is never shortened.
+The daemon deletes the journal only if the workload is removed and the checkpoint names the journal's last event, which is the removal record. It then asks the controller to delete that workload's decision records and reports the count, or `null` if the controller did not answer within three seconds (it still finishes the deletion). A journal is deleted whole or not at all. To rotate a long-running workload, release and remove it, export and purge, and enroll it again. The journal of an enrolled workload is never shortened.

@@ -600,7 +600,18 @@ fn handle(
             eprintln!(
                 "journal of removed workload {id} purged: {removed} events, head {event_hash}"
             );
-            (json!({"id": id, "events_removed": removed}), None)
+            // The journal is gone either way; the controller's copy of the
+            // decisions is reported as unknown if it could not be reached.
+            let controller = config.collector.as_ref().and_then(|collector| {
+                broker::controller_purge(collector, id)
+                    .map_err(|error| eprintln!("controller purge for {id}: {error}"))
+                    .ok()
+            });
+            (
+                json!({"id": id, "events_removed": removed,
+                       "controller_records_removed": controller}),
+                None,
+            )
         }
         _ => return Err("broker operations require a bound gateway identity".into()),
     };

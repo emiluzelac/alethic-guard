@@ -53,8 +53,8 @@ def serve(path: Path, store: Path, policy_directory: Path) -> None:
                     if request == {"op": "ping"}:
                         result = {"ok": True, "session": session}
                     elif set(request) == {"op", "workload_id"} and request["op"] == "purge":
-                        # Sent by the operator CLI after the daemon has purged
-                        # the journal of a removed workload.
+                        # Sent by the daemon (root; checked above) after it has
+                        # purged the exported journal of a removed workload.
                         workload = str(UUID(request["workload_id"]))
                         result = {"ok": True, "records_removed": adapter.store.purge_workload(workload)}
                     else:
