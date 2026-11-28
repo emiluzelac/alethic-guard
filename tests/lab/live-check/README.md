@@ -4,7 +4,7 @@ A quick check that a build of Guard works against real KVM, libvirt and QEMU, in
 
 ```sh
 docker build -f tests/lab/live-check/Dockerfile -t guard-live-check .
-run="docker run --rm --device /dev/kvm --cap-add SYS_ADMIN --cap-add NET_ADMIN \
+run="docker run --rm --init --device /dev/kvm --cap-add SYS_ADMIN --cap-add NET_ADMIN \
   --security-opt apparmor=unconfined --security-opt seccomp=unconfined \
   --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1 \
   --cpus 3 --memory 6g --pids-limit 2000 guard-live-check"
@@ -18,6 +18,6 @@ Each prints one `PASS` line per check and a final `RESULT` line with the commit 
 
 `mediated.py` runs the real daemon, gateway and controller. `gateway-wrapper` stands in for the guest: it becomes the real gateway process and a helper writes one guest request on the channel. There is no collector, so an admitted effect ends `FAILED`. It checks that the controller refuses when it has no installed policy and admits when it has; that a guest request queued behind a slow operator command (hashing a 1.2 GB image) is served; and that a purge also removes the controller's decision records.
 
-Run it on an idle host, and not straight after the image build. Guard gives each libvirt call two or three seconds; under load they time out, a containment is journaled with outcome `UNKNOWN`, the workload stays `CONTAINING` and refuses release until `terminate` is repeated, and a start can fail. That happened twice on 2026-11-28, both times right after a build. It is Guard reporting what it could not observe, and the lifecycle script repeats `terminate` when it sees it.
+Keep `--init`. Without it the script is process 1 of the container and never reaps the QEMU processes that libvirt leaves behind when a VM is destroyed. libvirt then waits on a process that has already exited, Guard's two- and three-second libvirt calls time out, containments are journaled `UNKNOWN`, and starts fail. That is a property of the container, not of Guard; it cost three wrong diagnoses on 2026-11-28.
 
 First run: 2026-11-28, Ubuntu 24.04 userspace on Linux 7.0.0-42-generic, Intel KVM, libvirt 10.0.0, QEMU 8.2.2.

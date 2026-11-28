@@ -81,12 +81,8 @@ sh("virsh", "-c", "qemu:///system", "resume", id)      # the VM now disagrees wi
 error = guard("workload", "resume", id, ok=False)
 assert not qemu(id), "VM survived automatic containment"
 auto = [e for e in events(id)[0] if e["event_type"] == "AUTOMATIC_CONTAINMENT"]
-assert len(auto) == 1 and auto[0]["result"] in ("RESUME_UNVERIFIED:VERIFIED", "RESUME_UNVERIFIED:UNKNOWN"), auto
+assert len(auto) == 1 and auto[0]["result"] == "RESUME_UNVERIFIED:VERIFIED", auto
 record("automatic_containment_journaled", result=auto[0]["result"], operator_error=error)
-if auto[0]["result"].endswith(":UNKNOWN"):
-    # Guard's libvirt calls time out after 2-3 s; on a loaded host the shutdown
-    # is then unobserved and the workload stays CONTAINING until asked again.
-    assert guard("workload", "terminate", id)["shutdown"] == "VERIFIED"
 
 # 3. second launch, then removal deletes every overlay and keeps the journal
 guard("workload", "release", id)
