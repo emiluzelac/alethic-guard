@@ -623,7 +623,17 @@ fn qemu_process_absent(id: Uuid) -> GuardResult<bool> {
         }
         let cmd = match std::fs::read(entry.path().join("cmdline")) {
             Ok(buf) => buf,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            // A process that exits between the directory listing and the
+            // read is gone either way: its entry has vanished (ENOENT) or the
+            // read reports ESRCH. Treating ESRCH as a failed observation made
+            // a just-destroyed VM's shutdown come back UNKNOWN now and then
+            // (seen once in nine runs on real KVM, 2026-11-28).
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    || err.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                continue;
+            }
             Err(err) => return Err(err.into()),
         };
         let args: Vec<_> = cmd.split(|byte| *byte == 0).collect();
