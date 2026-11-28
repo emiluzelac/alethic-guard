@@ -4,7 +4,14 @@ from uuid import uuid4
 
 import pytest
 
-from alethic_guard.alethic_adapter import AlethicAdapter, NormalizedAction, PolicySnapshot
+from alethic_guard.alethic_adapter import (
+    AlethicAdapter, InstalledPolicies, NormalizedAction, PolicySnapshot,
+)
+from alethic_guard.api import decide
+from alethic_guard.policy import BackendCapabilities, compile_policy
+
+EXAMPLES = Path(__file__).resolve().parents[2] / "policy/examples"
+PUBLISH = frozenset({"collector.publish"})
 
 
 def action():
@@ -19,7 +26,7 @@ def action():
 def test_action_evidence_links_to_original_proposal(tmp_path: Path):
     proposal = action()
     adapter = AlethicAdapter(tmp_path / "kernel.sqlite3")
-    decision = adapter.evaluate_action(proposal, PolicySnapshot(proposal.policy_digest, proposal.target))
+    decision = adapter.evaluate_action(proposal, PolicySnapshot(proposal.policy_digest, proposal.target, PUBLISH))
     assert decision.ok
     assert decision.trace_id
     assert decision.proposal_id
@@ -33,9 +40,84 @@ def test_action_evidence_links_to_original_proposal(tmp_path: Path):
 def test_untrusted_labels_or_target_do_not_govern(tmp_path: Path):
     proposal = action()
     adapter = AlethicAdapter(tmp_path / "kernel.sqlite3")
-    snapshot = PolicySnapshot(proposal.policy_digest, proposal.target)
+    snapshot = PolicySnapshot(proposal.policy_digest, proposal.target, PUBLISH)
     for modified in (replace(proposal, data_labels=("sensitive",)),
                      replace(proposal, target="https://wrong.example/test")):
         decision = adapter.evaluate_action(modified, snapshot)
         assert not decision.ok
         assert decision.action_id is None
+
+
+def install(directory: Path, example: str, mediated: bool = True):
+    compiled = compile_policy((EXAMPLES / example).read_bytes(), BackendCapabilities(mediated_api=mediated))
+    directory.mkdir(exist_ok=True)
+    (directory / f"{compiled.name}.json").write_bytes(compiled.canonical)
+    return compiled
+
+
+def request(digest: str, **changes):
+    fields = {
+        "workload_id": str(uuid4()), "generation": 1, "policy_digest": digest, "epoch": 0,
+        "operation": "collector.publish", "target": "https://collector.example/v1/fixture",
+        "payload_sha256": "a" * 64, "data_labels": ["public"], "request_id": str(uuid4()),
+        "idempotency_key": str(uuid4()), **changes,
+    }
+    return {"action": fields}
+
+
+def test_controller_decides_from_the_installed_policy(tmp_path: Path):
+    policies = tmp_path / "policies"
+    compiled = install(policies, "allowlisted-api.yaml")
+    adapter = AlethicAdapter(tmp_path / "kernel.sqlite3")
+    installed = InstalledPolicies(policies)
+
+    assert decide(adapter, installed, request(compiled.digest))["ok"]
+    # The daemon cannot widen the policy by naming another destination or operation.
+    for changes in ({"target": "https://elsewhere.example/v1/fixture"},
+                    {"operation": "shell.run"},
+                    {"data_labels": ["sensitive"]}):
+        refused = decide(adapter, installed, request(compiled.digest, **changes))
+        assert not refused["ok"] and refused["code"] == "GUARD_POLICY_DENIED"
+
+
+def test_request_cannot_describe_its_own_policy(tmp_path: Path):
+    policies = tmp_path / "policies"
+    compiled = install(policies, "allowlisted-api.yaml")
+    adapter = AlethicAdapter(tmp_path / "kernel.sqlite3")
+    forged = request(compiled.digest, target="https://elsewhere.example/v1/fixture")
+    forged["snapshot"] = {"digest": compiled.digest, "allowed_target": "https://elsewhere.example/v1/fixture"}
+    with pytest.raises(ValueError):
+        decide(adapter, InstalledPolicies(policies), forged)
+
+
+def test_unknown_changed_or_offline_policy_grants_nothing(tmp_path: Path):
+    policies = tmp_path / "policies"
+    compiled = install(policies, "allowlisted-api.yaml")
+    offline = install(policies, "offline-research.yaml", mediated=False)
+    adapter = AlethicAdapter(tmp_path / "kernel.sqlite3")
+    installed = InstalledPolicies(policies)
+
+    unknown = decide(adapter, installed, request("sha256:" + "0" * 64))
+    assert not unknown["ok"] and unknown["code"] == "GUARD_POLICY_UNKNOWN"
+    assert not decide(adapter, installed, request(offline.digest))["ok"]
+
+    # Replacing the installed file ends the old digest's authority at once.
+    path = policies / f"{compiled.name}.json"
+    path.write_bytes(compiled.canonical.replace(b"collector.example", b"other.example"))
+    assert decide(adapter, installed, request(compiled.digest))["code"] == "GUARD_POLICY_UNKNOWN"
+
+    # A symlink into the directory is not an installed policy.
+    path.unlink()
+    elsewhere = tmp_path / "elsewhere.json"
+    elsewhere.write_bytes(compiled.canonical)
+    path.symlink_to(elsewhere)
+    assert decide(adapter, installed, request(compiled.digest))["code"] == "GUARD_POLICY_UNKNOWN"
+
+    assert not decide(adapter, InstalledPolicies(tmp_path / "missing"), request(compiled.digest))["ok"]
+
+
+def test_policy_must_grant_the_operation(tmp_path: Path):
+    proposal = action()
+    adapter = AlethicAdapter(tmp_path / "kernel.sqlite3")
+    snapshot = PolicySnapshot(proposal.policy_digest, proposal.target, frozenset({"local_read"}))
+    assert not adapter.evaluate_action(proposal, snapshot).ok

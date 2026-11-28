@@ -264,13 +264,9 @@ pub fn prepare(
         request_id: request.request_id,
         idempotency_key: Uuid::new_v4(),
     };
-    let decision: Governance = controller_call(
-        config,
-        &json!({
-            "action": action,
-            "snapshot": {"digest": action.policy_digest, "allowed_target": config.target},
-        }),
-    )?;
+    // The controller reads what the policy grants from the installed file
+    // named by `action.policy_digest`. Nothing here tells it what to allow.
+    let decision: Governance = controller_call(config, &json!({"action": action}))?;
     let now = evidence::monotonic_ns()?;
     let nonce = fences.with_open(binding.id, || {
         registry.issue_grant(&action, &decision, peer, now)

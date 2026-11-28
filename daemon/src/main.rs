@@ -774,7 +774,17 @@ fn serve(mut config: Config, collector_path: Option<(&Path, bool)>) -> GuardResu
     let cutoff_fences = Arc::clone(&fences);
     thread::spawn(move || emergency::serve(cutoff_listener, &cutoff_fences));
     for stream in listener.incoming() {
-        let mut stream = stream?;
+        // A failed accept (a client that vanished, a momentary descriptor
+        // shortage) concerns one connection. Returning it would end the
+        // daemon, and the restart that follows shuts down every enrolled VM.
+        let mut stream = match stream {
+            Ok(stream) => stream,
+            Err(error) => {
+                eprintln!("operator accept failed: {error}");
+                thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
+        };
         let request = configure(&stream).and_then(|_| {
             let peer = peer_credentials(&stream)?;
             if peer.uid != 0 {
