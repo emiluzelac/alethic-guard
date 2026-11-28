@@ -221,7 +221,52 @@ fn only_a_released_workload_can_be_removed_and_its_journal_stays() {
 }
 
 #[test]
-fn a_journal_is_purged_only_whole_after_removal_and_against_its_head() {
+fn an_enrolled_journal_is_shortened_up_to_a_named_event_and_says_so() {
+    let mut registry = Registry::memory().unwrap();
+    let enrollment = enrolled();
+    let id = enrollment.id;
+    registry.enroll(&enrollment).unwrap();
+    for kind in [
+        "WORKLOAD_ENROLLED",
+        "HOST_NETWORK_OBSERVED",
+        "HOST_NETWORK_OBSERVED",
+        "HOST_NETWORK_OBSERVED",
+    ] {
+        registry
+            .record_host_observation(id, kind, "VERIFIED")
+            .unwrap();
+    }
+    let before = registry.observation_page(id, 0).unwrap();
+    let third = &before[2];
+
+    assert!(registry.purge_journal(id, 3, "sha256:wrong").is_err());
+    assert!(registry.purge_journal(id, 9, &third.event_hash).is_err());
+    assert_eq!(registry.observation_page(id, 0).unwrap().len(), 4);
+    assert_eq!(registry.purge_journal(id, 3, &third.event_hash).unwrap(), 2);
+
+    // The named event is now the first; the chain runs on from it and ends
+    // with the record of the purge.
+    let kept = registry.observation_page(id, 0).unwrap();
+    let sequences: Vec<_> = kept.iter().map(|event| event.sequence).collect();
+    assert_eq!(sequences, [3, 4, 5]);
+    assert_eq!(kept[0].event_hash, third.event_hash);
+    assert_eq!(kept[1].prev_event_hash, third.event_hash);
+    assert_eq!(kept[2].event_type, "JOURNAL_PURGED");
+    assert_eq!(kept[2].result, "BEFORE:3");
+    assert_eq!(kept[2].prev_event_hash, kept[1].event_hash);
+
+    // Asking again removes nothing and journals nothing; appends still work.
+    assert_eq!(registry.purge_journal(id, 3, &third.event_hash).unwrap(), 0);
+    registry
+        .record_host_observation(id, "HOST_NETWORK_OBSERVED", "VERIFIED")
+        .unwrap();
+    let after = registry.observation_page(id, 0).unwrap();
+    assert_eq!(after.len(), 4);
+    assert_eq!(after[3].sequence, 6);
+}
+
+#[test]
+fn a_removed_journal_is_purged_only_whole_and_against_its_head() {
     let mut registry = Registry::memory().unwrap();
     let enrollment = enrolled();
     let id = enrollment.id;
@@ -242,8 +287,9 @@ fn a_journal_is_purged_only_whole_after_removal_and_against_its_head() {
     };
 
     let (sequence, hash) = head(&registry);
-    // Still enrolled.
-    assert!(registry.purge_journal(id, sequence, &hash).is_err());
+    // Still enrolled: nothing precedes the named event, so nothing goes.
+    assert_eq!(registry.purge_journal(id, sequence, &hash).unwrap(), 0);
+    assert_eq!(registry.observation_page(id, 0).unwrap().len(), 1);
     registry.remove(id).unwrap();
     // The export predates the removal record, so it is not complete.
     assert!(registry.purge_journal(id, sequence, &hash).is_err());

@@ -150,7 +150,9 @@ def main(argv: list[str] | None = None) -> int:
     purge = evidence.add_parser("purge")
     purge.add_argument("id", type=uuid.UUID)
     purge.add_argument("--checkpoint", type=Path, required=True,
-                       help="head checkpoint written by 'evidence verify' on a complete export")
+                       help="checkpoint written by 'evidence verify' on an export: the journal's "
+                            "last event for a removed workload; for an enrolled one, the event "
+                            "to keep as the first")
     verify = evidence.add_parser("verify")
     verify.add_argument("file", type=Path)
     verify.add_argument("--checkpoint", type=Path)

@@ -3,7 +3,7 @@ FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       libvirt-daemon-system libvirt-clients qemu-system-x86 qemu-utils acl python3-venv \
-      iproute2 nftables ca-certificates curl build-essential pkg-config procps \
+      iproute2 nftables ca-certificates curl build-essential pkg-config procps strace \
     && rm -rf /var/lib/apt/lists/*
 RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.85.0
 COPY . /src

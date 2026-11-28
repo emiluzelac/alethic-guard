@@ -60,6 +60,8 @@ sudo systemctl restart alethic-guardd.service
 
 The mediated operator socket parent must permit traversal by the dedicated gateway users. The socket is limited by owner/group and peer credentials. Guard creates a second socket at `operator.sock.emergency`, with mode `0600` and a host-root peer check, for `workload cutoff`. During startup, the daemon stops and reconciles any gateway from a previous incarnation before admitting new work. Rotate the root-owned configuration and requalify if you change the collector address, TLS trust, guest image, or backend. See [the lab instructions](../tests/lab/README.md).
 
+The daemon serves each operator-socket connection on its own thread, up to 64 at a time, and changes workload state one request at a time. Reading whole images to verify them, which `create`, `start`, `resume` and `release` do and which takes seconds per gigabyte, happens before a request takes its turn, so it does not delay another workload's gateway. A `virsh` call that hangs still does, for the two or three seconds Guard allows it.
+
 ## Release evidence staging
 
 Use `policy/examples/release-evidence.yaml` with the mediated setup above. Set its exact HTTPS destination to match the collector configuration and keep the path `/v1/release-evidence`. Compile it with `--mediated-api` and install it as `release-evidence.json` before enrolling the workload with `--profile release-evidence`. Add this property to the collector JSON and install the file as root-owned mode `0400` in a protected directory.
@@ -111,7 +113,7 @@ This deletes all of that workload's overlay disks, including anything the guest 
 
 The daemon journal and the controller's decision store are append-only. A mediated workload can make at most one request a second, and each admitted request adds four journal events and three controller records. Decision time does not depend on the size of the controller store.
 
-Space is reclaimed one workload at a time, after it has been removed, and only against proof that its journal was copied out first:
+Space is reclaimed one workload at a time, and only against proof that its journal was copied out first:
 
 ```sh
 alethic-guard evidence export WORKLOAD_ID --output evidence.jsonl
@@ -120,4 +122,6 @@ alethic-guard evidence verify evidence.jsonl --write-checkpoint head.json
 sudo /opt/alethic-guard/current/venv/bin/alethic-guard evidence purge WORKLOAD_ID --checkpoint head.json
 ```
 
-The daemon deletes the journal only if the workload is removed and the checkpoint names the journal's last event, which is the removal record. It then asks the controller to delete that workload's decision records and reports the count, or `null` if the controller did not answer within three seconds (it still finishes the deletion). A journal is deleted whole or not at all. To rotate a long-running workload, release and remove it, export and purge, and enroll it again. The journal of an enrolled workload is never shortened.
+For a removed workload the checkpoint must name the journal's last event, which is the removal record, and the journal is deleted whole. The daemon then asks the controller to delete that workload's decision records and reports the count, or `null` if the controller did not answer within three seconds (it still finishes the deletion).
+
+For a workload that is still enrolled, the same three commands shorten its journal while it runs. The daemon deletes the events before the one the checkpoint names, keeps that event as the first, and records the purge in the journal. Keep every export and its checkpoint: the next export starts at that event, and `evidence verify next.jsonl --checkpoint head.json` shows that it continues the previous one. The controller's decision records for an enrolled workload are not reduced this way; they go when the workload is removed and purged.
