@@ -93,7 +93,7 @@ def _evidence(args: argparse.Namespace) -> dict:
             "sequence": checkpoint["sequence"], "event_hash": checkpoint["event_hash"],
         })
     if args.verb == "export":
-        sequence = 0
+        sequence = count = 0
         with args.output.open("x", encoding="utf-8") as output:
             while True:
                 records = daemon_call(args.socket, {
@@ -104,7 +104,8 @@ def _evidence(args: argparse.Namespace) -> dict:
                 for record in records:
                     output.write(json.dumps(record, separators=(",", ":")) + "\n")
                 sequence = records[-1]["sequence"]
-        return {"events": sequence, "output": str(args.output)}
+                count += len(records)
+        return {"events": count, "last_sequence": sequence, "output": str(args.output)}
     checkpoint = json.loads(args.checkpoint.read_bytes()) if args.checkpoint else None
     verification = verify_file(args.file, checkpoint)
     if args.write_checkpoint:

@@ -374,14 +374,18 @@ fn prepare(
         },
         Request::Resume { id } => match enrolled(*id)? {
             Some(row) if row.mode == Mode::Paused => {
-                let checked = config.validate_contents(&row).map_err(text);
+                // Where the files are is checked first: a path that is no
+                // longer an approved regular file must not be read at all.
+                let checked = config.validate_enrolled(&row).map_err(text);
                 Prepared::Artifacts(row.enrollment, checked)
             }
             _ => Prepared::Nothing,
         },
         Request::Release { id } => match enrolled(*id)? {
             Some(row) if matches!(row.mode, Mode::Contained | Mode::Terminated) => {
-                let checked = config.validate_contents(&row).map_err(text);
+                // Where the files are is checked first: a path that is no
+                // longer an approved regular file must not be read at all.
+                let checked = config.validate_enrolled(&row).map_err(text);
                 Prepared::Artifacts(row.enrollment, checked)
             }
             _ => Prepared::Nothing,
@@ -1081,6 +1085,13 @@ fn answer(mut stream: UnixStream, registry: &Mutex<Registry>, config: &Config, f
         let request: Request = read_frame(&stream)?;
         let prepared = prepare(&request, registry, config, peer.uid)?;
         let mut registry = lock(registry);
+        if peer.uid != 0 {
+            // Again, now that nothing can change underneath: while this
+            // request waited, its gateway may have been stopped and the
+            // identity handed to the next launch.
+            let binding = registry.gateway_by_uid(peer.uid)?;
+            registry.require_gateway_process(binding, peer)?;
+        }
         // A gateway that stopped waiting has already told its guest the
         // request failed. Admitting the effect now would journal one that is
         // never sent, and its failure report can overtake this request.
