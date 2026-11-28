@@ -25,4 +25,4 @@ cargo test --manifest-path daemon/Cargo.toml --locked
 cargo test --manifest-path gateway/Cargo.toml --locked
 ```
 
-The optional controller dependency pins the published `alethic-kernel==0.4.0` wheel. [Release qualification](docs/TEST_PLAN.md) covers the installed package and the measured runtime configuration.
+The optional controller dependency pins the published `alethic-kernel==0.5.0` wheel. [Release qualification](docs/TEST_PLAN.md) covers the installed package and the measured runtime configuration.
