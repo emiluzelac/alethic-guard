@@ -1,0 +1,28 @@
+#!/usr/bin/python3 -I
+"""Lab stand-in for a guest: becomes the real gateway, with a helper playing the guest end of the channel."""
+import json, os, socket, sys, time, uuid
+REAL = "/src/gateway/target/release/alethic-guard-gateway"
+guest, host = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+if os.fork() == 0:
+    host.close()
+    os.close(3)
+    try:
+        while not os.path.exists("/tmp/guest-go"):
+            time.sleep(0.02)
+        request = {"request_id": str(uuid.uuid4()), "operation": "collector.publish", "fixture_id": "public-demo"}
+        sent = time.monotonic()
+        guest.sendall(json.dumps(request).encode() + b"\n")
+        guest.settimeout(40)
+        reply = guest.makefile("rb").readline(4096)
+        line = {"request": request, "reply": json.loads(reply) if reply else None,
+                "seconds": round(time.monotonic() - sent, 3), "uid": os.getuid()}
+    except Exception as error:
+        line = {"error": repr(error)}
+    with open("/tmp/guest-results.jsonl", "a") as out:
+        out.write(json.dumps(line) + "\n")
+    time.sleep(3600)
+    os._exit(0)
+guest.close()
+os.dup2(host.fileno(), 3)
+os.set_inheritable(3, True)
+os.execv(REAL, [REAL, *sys.argv[1:]])
