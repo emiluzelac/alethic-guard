@@ -8,13 +8,27 @@ import socket
 import struct
 from uuid import uuid4
 
-from alethic_guard.alethic_adapter import AlethicAdapter, NormalizedAction, PolicySnapshot
+from alethic_guard.alethic_adapter import AlethicAdapter, InstalledPolicies, NormalizedAction
 
 _MAX_FRAME = 16_384
 
 
-def serve(path: Path, store: Path) -> None:
+def decide(adapter: AlethicAdapter, policies: InstalledPolicies, request: dict) -> dict:
+    """Judge one daemon request against the policy installed on this host.
+
+    The request carries the action alone. What the policy grants is read
+    from the installed file here; a request that also describes its own
+    policy is malformed.
+    """
+    if set(request) != {"action"}:
+        raise ValueError("expected an action")
+    action = NormalizedAction(**request["action"])
+    return asdict(adapter.evaluate_action(action, policies.snapshot(action.policy_digest)))
+
+
+def serve(path: Path, store: Path, policy_directory: Path) -> None:
     adapter = AlethicAdapter(store)
+    policies = InstalledPolicies(policy_directory)
     session = str(uuid4())
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
         if path.exists() and path.is_socket():
@@ -39,11 +53,7 @@ def serve(path: Path, store: Path) -> None:
                     if request == {"op": "ping"}:
                         result = {"ok": True, "session": session}
                     else:
-                        if set(request) != {"action", "snapshot"}:
-                            continue
-                        action = NormalizedAction(**request["action"])
-                        decision = adapter.evaluate_action(action, PolicySnapshot(**request["snapshot"]))
-                        result = {**asdict(decision), "session": session}
+                        result = {**decide(adapter, policies, request), "session": session}
                     client.sendall(json.dumps(result).encode() + b"\n")
                 except (ValueError, TypeError, KeyError, OSError):
                     # A malformed or interrupted exchange grants no authority.
@@ -54,8 +64,9 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("socket", type=Path)
     parser.add_argument("store", type=Path)
+    parser.add_argument("policies", type=Path, help="directory of operator-installed compiled policies")
     args = parser.parse_args()
-    serve(args.socket, args.store)
+    serve(args.socket, args.store, args.policies)
 
 
 if __name__ == "__main__":
