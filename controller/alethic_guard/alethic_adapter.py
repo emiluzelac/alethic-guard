@@ -7,8 +7,6 @@ from pathlib import Path
 from uuid import uuid4
 
 from alethic import Kernel, SqliteStore, SymbolicValidator, ValidationResult
-# Private, and safe only because the kernel version is pinned exactly.
-from alethic.sqlite_store import _row_to_rec
 
 
 @dataclass(frozen=True)
@@ -126,39 +124,22 @@ class GuardPolicyValidator:
         )
 
 
-class _TraceRecords:
-    """One decision's view of the store: only that decision's own records.
-
-    The kernel reads whole slots before every decision and keeps the records
-    of the current trace. Each Guard decision has a fresh trace and nothing
-    here is persistent-scope, so the rest of the table can never change the
-    outcome; reading it made every decision slower as the store grew, without
-    limit. This asks SQLite for the trace's rows (indexed) in append order.
-    Everything else goes to the real store.
-    """
-
-    def __init__(self, store: SqliteStore, trace_id: str):
-        self._store = store
-        self._trace_id = trace_id
-
-    def list_slot(self, slot):
-        return self._store.list_trace(slot, self._trace_id)
-
-    def __getattr__(self, name):
-        return getattr(self._store, name)
-
-
 class _Store(SqliteStore):
-    def list_trace(self, slot, trace_id):
+    def purge_workload(self, workload_id):
+        """Delete every record of the decisions made for one workload.
+
+        The kernel's store has no delete, so this uses its connection
+        directly; recheck it when the pinned kernel version changes.
+        """
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM records WHERE trace_id=? AND slot=? ORDER BY rowid",
-                (trace_id, slot),
-            ).fetchall()
-            records = [_row_to_rec(row) for row in rows]
-            for record in records:
-                self._check_ttl(record)
-            return records
+            removed = self._conn.execute(
+                "DELETE FROM records WHERE trace_id IN ("
+                " SELECT trace_id FROM records WHERE slot='actions'"
+                " AND json_extract(payload, '$.workload_id')=?)",
+                (workload_id,),
+            ).rowcount
+            self._conn.commit()
+            return removed
 
 
 class AlethicAdapter:
@@ -173,8 +154,10 @@ class AlethicAdapter:
         # installed policy has the action's digest; the refusal is recorded
         # either way.
         trace_id = str(uuid4())
+        # Since kernel 0.5.0 a decision reads only its own trace's records
+        # (SqliteStore.list_trace), so its cost does not follow the store's size.
         kernel = Kernel(
-            store=_TraceRecords(self.store, trace_id),
+            store=self.store,
             action_validators=[SymbolicValidator(), GuardPolicyValidator(snapshot)],
         )
         payload = asdict(action)

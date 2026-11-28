@@ -229,6 +229,25 @@ pub fn controller_session(config: &CollectorConfig) -> GuardResult<Uuid> {
     Ok(response.session)
 }
 
+/// Ask the controller to drop the decision records of a workload whose
+/// journal this daemon has just purged. Only the daemon sends this, after
+/// its own checks, so the controller's records cannot be removed for a
+/// workload that is still enrolled or whose journal was not exported.
+pub fn controller_purge(config: &CollectorConfig, workload: Uuid) -> GuardResult<u64> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Purged {
+        ok: bool,
+        records_removed: u64,
+    }
+    let response: Purged =
+        controller_call(config, &json!({"op": "purge", "workload_id": workload}))?;
+    if !response.ok {
+        return Err("controller refused the purge".into());
+    }
+    Ok(response.records_removed)
+}
+
 pub fn prepare(
     registry: &mut Registry,
     config: &CollectorConfig,

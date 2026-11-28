@@ -107,6 +107,17 @@ sudo /opt/alethic-guard/current/venv/bin/alethic-guard workload remove WORKLOAD_
 
 This deletes all of that workload's overlay disks, including anything the guest wrote to them, and its enrollment. Copy out what you need first. The workload's journal is kept and `evidence export` still works with its ID. Removal is refused unless the workload is released (`READY`) and its VM is verified absent.
 
-## Growth
+## Growth and rotation
 
-The daemon journal and the controller's decision store are append-only and are never pruned. A mediated workload can make at most one request a second, and each admitted request adds four journal events and three controller records. Decision time no longer depends on the size of the controller store. Watch the size of `/var/lib/alethic-guard/state` and `/var/lib/alethic-guard/controller` on a long-lived host; Guard has no rotation yet.
+The daemon journal and the controller's decision store are append-only. A mediated workload can make at most one request a second, and each admitted request adds four journal events and three controller records. Decision time does not depend on the size of the controller store.
+
+Space is reclaimed one workload at a time, after it has been removed, and only against proof that its journal was copied out first:
+
+```sh
+alethic-guard evidence export WORKLOAD_ID --output evidence.jsonl
+alethic-guard evidence verify evidence.jsonl --write-checkpoint head.json
+# copy evidence.jsonl and head.json off the host, then:
+sudo /opt/alethic-guard/current/venv/bin/alethic-guard evidence purge WORKLOAD_ID --checkpoint head.json
+```
+
+The daemon deletes the journal only if the workload is removed and the checkpoint names the journal's last event, which is the removal record. It then asks the controller to delete that workload's decision records and reports the count, or `null` if the controller did not answer within three seconds (it still finishes the deletion). A journal is deleted whole or not at all. To rotate a long-running workload, release and remove it, export and purge, and enroll it again. The journal of an enrolled workload is never shortened.

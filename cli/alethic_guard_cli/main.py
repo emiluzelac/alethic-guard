@@ -84,6 +84,14 @@ def _workload(args: argparse.Namespace) -> dict:
 
 
 def _evidence(args: argparse.Namespace) -> dict:
+    if args.verb == "purge":
+        checkpoint = json.loads(args.checkpoint.read_bytes())
+        if set(checkpoint) != {"workload_id", "sequence", "event_hash"} or checkpoint["workload_id"] != str(args.id):
+            raise ValueError("checkpoint does not belong to this workload")
+        return daemon_call(args.socket, {
+            "command": "evidence_purge", "id": str(args.id),
+            "sequence": checkpoint["sequence"], "event_hash": checkpoint["event_hash"],
+        })
     if args.verb == "export":
         sequence = 0
         with args.output.open("x", encoding="utf-8") as output:
@@ -139,6 +147,10 @@ def main(argv: list[str] | None = None) -> int:
     export.add_argument("id", type=uuid.UUID)
     export.add_argument("--format", choices=("jsonl",), default="jsonl")
     export.add_argument("--output", type=Path, required=True)
+    purge = evidence.add_parser("purge")
+    purge.add_argument("id", type=uuid.UUID)
+    purge.add_argument("--checkpoint", type=Path, required=True,
+                       help="head checkpoint written by 'evidence verify' on a complete export")
     verify = evidence.add_parser("verify")
     verify.add_argument("file", type=Path)
     verify.add_argument("--checkpoint", type=Path)

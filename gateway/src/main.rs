@@ -23,6 +23,11 @@ use std::{
 
 const MAX_REQUEST: u64 = 2048;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
+// The daemon serves one request at a time, so an answer can wait behind an
+// operator command such as a VM start. Waiting 3 s denied guest requests that
+// would have been served a moment later. A permit lives 10 s from issue, so
+// waiting longer than this for one answer could not succeed anyway.
+const DAEMON_WAIT: Duration = Duration::from_secs(8);
 
 fn rpc<T: DeserializeOwned>(path: &Path, request: Value) -> GuardResult<T> {
     let mut socket = UnixStream::connect(path)?;
@@ -31,6 +36,7 @@ fn rpc<T: DeserializeOwned>(path: &Path, request: Value) -> GuardResult<T> {
         return Err("daemon has unexpected host credentials".into());
     }
     write_frame(&mut socket, &request)?;
+    socket.set_read_timeout(Some(DAEMON_WAIT))?;
     let response: Value = read_frame(&socket)?;
     if response["ok"] != true {
         return Err("daemon refused the effect".into());

@@ -143,3 +143,19 @@ def test_a_decision_reads_only_its_own_records(tmp_path: Path, monkeypatch):
     assert not refused.ok and refused.code == "GUARD_POLICY_DENIED"
     # Earlier decisions are still in the store, untouched.
     assert adapter.store.get(decision.action_id).payload["request_id"] == later.request_id
+
+
+def test_purge_removes_one_workloads_decisions_only(tmp_path: Path):
+    adapter = AlethicAdapter(tmp_path / "kernel.sqlite3")
+    kept, gone = action(), action()
+    snapshot = PolicySnapshot(kept.policy_digest, kept.target, PUBLISH)
+    survivor = adapter.evaluate_action(kept, snapshot)
+    removed = adapter.evaluate_action(gone, snapshot)
+    refused = adapter.evaluate_action(replace(gone, request_id=str(uuid4()), target="https://wrong.example/x"), snapshot)
+
+    assert adapter.store.purge_workload(gone.workload_id) >= 4
+    for record_id in (removed.proposal_id, removed.action_id, removed.evidence_id, refused.proposal_id):
+        assert adapter.store.get(record_id) is None
+    assert adapter.store.get(survivor.action_id) is not None
+    assert adapter.store.purge_workload(gone.workload_id) == 0
+    assert adapter.evaluate_action(action(), snapshot).ok

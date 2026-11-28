@@ -21,7 +21,7 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "alethic-kernel", marker = "extra == 'controller'", specifier = "==0.4.0" },
+    { name = "alethic-kernel", marker = "extra == 'controller'", specifier = "==0.5.0" },
     { name = "jsonschema", specifier = ">=4.23,<5" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8,<10" },
     { name = "pyyaml", specifier = ">=6,<7" },
@@ -30,11 +30,11 @@ provides-extras = ["controller", "test"]
 
 [[package]]
 name = "alethic-kernel"
-version = "0.4.0"
+version = "0.5.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/0b/d3/24d885c6eae7a21c924f564cc72eab6a01b49ab501eab82048079536e349/alethic_kernel-0.4.0.tar.gz", hash = "sha256:33090345cd9341f2b33848e6d22d16afa2a2d3330bb7485cf38830d3585c44ff", size = 197029, upload-time = "2026-11-23T03:14:57.567Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/de/4a/00fbd8b6ddbf6e7896586f53597de2e4d5dc3b0a24119d1c3b4c1dbeb408/alethic_kernel-0.5.0.tar.gz", hash = "sha256:659fe0e08897cd27bba135545e7674d78e837aa5bb4c57ddd4b8f2118d8677e3", size = 212569, upload-time = "2026-11-28T21:51:55.236Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/24/ad/5c907c54c7ac21ec4893992c5590a165d51c063c1db3d203fd7e03015f83/alethic_kernel-0.4.0-py3-none-any.whl", hash = "sha256:34b9bcc3d4efd05721be934f060d26aea55cabdaea8073eeb239acf90e2567be", size = 32361, upload-time = "2026-11-23T03:14:56.614Z" },
+    { url = "https://files.pythonhosted.org/packages/93/f6/5278bbfde5da8d278d26da5a2af642975d4485a1e4c9cc5293f95f095699/alethic_kernel-0.5.0-py3-none-any.whl", hash = "sha256:1853b374ed3865c0e16ac29b43a5cd49ad1fa2850ca0b40dc8160b97c9fcd518", size = 43936, upload-time = "2026-11-28T21:51:54.32Z" },
 ]
 
 [[package]]

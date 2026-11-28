@@ -2,7 +2,7 @@
 set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-commit=a8fc86bf39f1286d9f7471ae4e8100b96bab3d30
+commit=770f6cdde2bdae440863ee3a6f63fb6f7a5e3bc9
 source_repo=https://github.com/emiluzelac/alethic.git
 wheel_dir=${1:-"$repo/.wheels"}
 mkdir -p "$wheel_dir"
@@ -18,5 +18,5 @@ test "$(git -C "$source_dir" rev-parse HEAD)" = "$commit"
     SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)" PYTHONHASHSEED=0 uv build --python 3.12 \
         --build-constraint "$repo/scripts/kernel-build-constraints.txt" --wheel --out-dir "$wheel_dir"
 )
-python3 "$repo/scripts/normalize-kernel-wheel.py" "$wheel_dir/alethic_kernel-0.4.0-py3-none-any.whl"
+python3 "$repo/scripts/normalize-kernel-wheel.py" "$wheel_dir/alethic_kernel-0.5.0-py3-none-any.whl"
 "$repo/scripts/verify-kernel-wheel" "$wheel_dir"
