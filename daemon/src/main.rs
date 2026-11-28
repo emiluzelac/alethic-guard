@@ -102,6 +102,11 @@ enum Request {
         id: Uuid,
         after: u64,
     },
+    EvidencePurge {
+        id: Uuid,
+        sequence: u64,
+        event_hash: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -585,6 +590,17 @@ fn handle(
                 return Err("unmanaged workload".into());
             }
             (json!({"events": events}), None)
+        }
+        Request::EvidencePurge {
+            id,
+            sequence,
+            event_hash,
+        } => {
+            let removed = registry.purge_journal(id, sequence, &event_hash)?;
+            eprintln!(
+                "journal of removed workload {id} purged: {removed} events, head {event_hash}"
+            );
+            (json!({"id": id, "events_removed": removed}), None)
         }
         _ => return Err("broker operations require a bound gateway identity".into()),
     };

@@ -126,6 +126,45 @@ pub fn page(conn: &Connection, workload: Uuid, after: u64) -> GuardResult<Vec<Ev
 }
 
 impl crate::lifecycle::Registry {
+    /// Delete the journal of a workload that is no longer enrolled.
+    ///
+    /// The caller names the journal's last event. Only someone holding a
+    /// complete export can, so nothing is deleted that was not first copied
+    /// out. A journal is removed whole or not at all: a chain with a missing
+    /// beginning could not be verified. The append-only trigger is lifted
+    /// inside the same transaction and is back before it commits.
+    pub fn purge_journal(&mut self, id: Uuid, sequence: u64, event_hash: &str) -> GuardResult<u64> {
+        if self.get(id)?.is_some() {
+            return Err("purge requires a removed workload".into());
+        }
+        let txn = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let head: Option<(u64, String)> = txn
+            .query_row(
+                "SELECT sequence, hash FROM events WHERE workload = ?1 ORDER BY sequence DESC LIMIT 1",
+                [id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match head {
+            None => return Err("no journal for this workload".into()),
+            Some((last, hash)) if last == sequence && hash == event_hash => {}
+            Some(_) => {
+                return Err("checkpoint is not the head of this workload's journal".into());
+            }
+        }
+        txn.execute_batch("DROP TRIGGER events_no_delete;")?;
+        let removed = txn.execute("DELETE FROM events WHERE workload = ?1", [id.to_string()])?;
+        txn.execute("DELETE FROM effects WHERE workload = ?1", [id.to_string()])?;
+        txn.execute_batch(
+            "CREATE TRIGGER events_no_delete BEFORE DELETE ON events
+                 BEGIN SELECT RAISE(ABORT, 'journal is append-only'); END;",
+        )?;
+        txn.commit()?;
+        Ok(u64::try_from(removed)?)
+    }
+
     pub fn observation_page(&self, workload: Uuid, after: u64) -> GuardResult<Vec<Event>> {
         page(&self.conn, workload, after)
     }

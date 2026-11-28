@@ -221,6 +221,54 @@ fn only_a_released_workload_can_be_removed_and_its_journal_stays() {
 }
 
 #[test]
+fn a_journal_is_purged_only_whole_after_removal_and_against_its_head() {
+    let mut registry = Registry::memory().unwrap();
+    let enrollment = enrolled();
+    let id = enrollment.id;
+    registry.enroll(&enrollment).unwrap();
+    let mut other = enrolled();
+    other.id = Uuid::new_v4();
+    registry.enroll(&other).unwrap();
+    registry
+        .record_host_observation(id, "WORKLOAD_ENROLLED", "VERIFIED")
+        .unwrap();
+    registry
+        .record_host_observation(other.id, "WORKLOAD_ENROLLED", "VERIFIED")
+        .unwrap();
+    let head = |registry: &Registry| {
+        let events = registry.observation_page(id, 0).unwrap();
+        let last = events.last().unwrap();
+        (last.sequence, last.event_hash.clone())
+    };
+
+    let (sequence, hash) = head(&registry);
+    // Still enrolled.
+    assert!(registry.purge_journal(id, sequence, &hash).is_err());
+    registry.remove(id).unwrap();
+    // The export predates the removal record, so it is not complete.
+    assert!(registry.purge_journal(id, sequence, &hash).is_err());
+    let (sequence, hash) = head(&registry);
+    assert!(
+        registry
+            .purge_journal(id, sequence, "sha256:wrong")
+            .is_err()
+    );
+    assert_eq!(
+        registry.purge_journal(id, sequence, &hash).unwrap(),
+        sequence
+    );
+
+    assert!(registry.observation_page(id, 0).unwrap().is_empty());
+    assert!(registry.purge_journal(id, sequence, &hash).is_err());
+    // Another workload's journal is untouched and the journal is append-only again.
+    assert_eq!(registry.observation_page(other.id, 0).unwrap().len(), 1);
+    registry
+        .record_host_observation(other.id, "HOST_NETWORK_OBSERVED", "VERIFIED")
+        .unwrap();
+    assert_eq!(registry.observation_page(other.id, 0).unwrap().len(), 2);
+}
+
+#[test]
 fn failed_resume_artifact_validation_contains_the_paused_vm() {
     let mut registry = Registry::memory().unwrap();
     let enrollment = enrolled();

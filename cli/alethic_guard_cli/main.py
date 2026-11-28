@@ -83,7 +83,31 @@ def _workload(args: argparse.Namespace) -> dict:
     return {**result, "emergency": early_cutoff}
 
 
+def _controller_purge(path: Path, workload: str) -> int | None:
+    """Ask the controller, if this host runs one, to drop a workload's decisions."""
+    if not path.is_socket():
+        return None
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(60)
+        client.connect(str(path))
+        client.sendall(json.dumps({"op": "purge", "workload_id": workload}).encode() + b"\n")
+        with client.makefile("rb") as response:
+            line = response.readline(_MAX_FRAME + 1)
+    if not line.endswith(b"\n"):
+        raise ValueError("the controller did not confirm the purge")
+    return json.loads(line)["records_removed"]
+
+
 def _evidence(args: argparse.Namespace) -> dict:
+    if args.verb == "purge":
+        checkpoint = json.loads(args.checkpoint.read_bytes())
+        if set(checkpoint) != {"workload_id", "sequence", "event_hash"} or checkpoint["workload_id"] != str(args.id):
+            raise ValueError("checkpoint does not belong to this workload")
+        result = daemon_call(args.socket, {
+            "command": "evidence_purge", "id": str(args.id),
+            "sequence": checkpoint["sequence"], "event_hash": checkpoint["event_hash"],
+        })
+        return {**result, "controller_records_removed": _controller_purge(args.controller_socket, str(args.id))}
     if args.verb == "export":
         sequence = 0
         with args.output.open("x", encoding="utf-8") as output:
@@ -139,6 +163,12 @@ def main(argv: list[str] | None = None) -> int:
     export.add_argument("id", type=uuid.UUID)
     export.add_argument("--format", choices=("jsonl",), default="jsonl")
     export.add_argument("--output", type=Path, required=True)
+    purge = evidence.add_parser("purge")
+    purge.add_argument("id", type=uuid.UUID)
+    purge.add_argument("--checkpoint", type=Path, required=True,
+                       help="head checkpoint written by 'evidence verify' on a complete export")
+    purge.add_argument("--controller-socket", type=Path,
+                       default=Path("/var/lib/alethic-guard/controller/controller.sock"))
     verify = evidence.add_parser("verify")
     verify.add_argument("file", type=Path)
     verify.add_argument("--checkpoint", type=Path)

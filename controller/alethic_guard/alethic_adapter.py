@@ -161,6 +161,19 @@ class _Store(SqliteStore):
             return records
 
 
+    def purge_workload(self, workload_id):
+        """Delete every record of the decisions made for one workload."""
+        with self._lock:
+            removed = self._conn.execute(
+                "DELETE FROM records WHERE trace_id IN ("
+                " SELECT trace_id FROM records WHERE slot='actions'"
+                " AND json_extract(payload, '$.workload_id')=?)",
+                (workload_id,),
+            ).rowcount
+            self._conn.commit()
+            return removed
+
+
 class AlethicAdapter:
     def __init__(self, store_path: Path):
         self.store = _Store(str(store_path))

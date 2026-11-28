@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import socket
 import struct
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from alethic_guard.alethic_adapter import AlethicAdapter, InstalledPolicies, NormalizedAction
 
@@ -52,6 +52,11 @@ def serve(path: Path, store: Path, policy_directory: Path) -> None:
                     request = json.loads(frame)
                     if request == {"op": "ping"}:
                         result = {"ok": True, "session": session}
+                    elif set(request) == {"op", "workload_id"} and request["op"] == "purge":
+                        # Sent by the operator CLI after the daemon has purged
+                        # the journal of a removed workload.
+                        workload = str(UUID(request["workload_id"]))
+                        result = {"ok": True, "records_removed": adapter.store.purge_workload(workload)}
                     else:
                         result = {**decide(adapter, policies, request), "session": session}
                     client.sendall(json.dumps(result).encode() + b"\n")
