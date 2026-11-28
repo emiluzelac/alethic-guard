@@ -146,12 +146,27 @@ fn process_request(
     {
         return Err("daemon returned a different action".into());
     }
-    rpc::<Value>(
+    if let Err(error) = rpc::<Value>(
         daemon,
         json!({
             "command": "broker_redeem", "nonce": prepared.nonce, "action": prepared.action,
         }),
-    )?;
+    ) {
+        // No answer is not a refusal. The daemon serves one request at a time
+        // and may still apply this redemption after the wait here has ended,
+        // leaving an admitted effect in the journal that was never sent.
+        // Requests are served in order, so this one lands after it and
+        // records the truth; if the redemption was refused there is no
+        // admitted effect and the daemon rejects this, changing nothing.
+        let _ = rpc::<Value>(
+            daemon,
+            json!({
+                "command": "broker_finish", "nonce": prepared.nonce,
+                "outcome": Outcome::Failed,
+            }),
+        );
+        return Err(error);
+    }
     let mut sent = false;
     let outcome = match collect(daemon, tls, &prepared, &body, &mut sent) {
         Ok(()) => Outcome::Succeeded,

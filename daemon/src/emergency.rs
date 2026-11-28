@@ -145,6 +145,19 @@ impl Fences {
         Ok(())
     }
 
+    /// Drop the gate of a workload that has been removed. A latched gate stays.
+    pub fn forget(&self, id: Uuid) -> GuardResult<()> {
+        let mut gates = self
+            .gates
+            .lock()
+            .map_err(|_| "emergency gate registry unavailable")?;
+        if let Some(gate) = gates.get(&id) {
+            gate.check()?;
+        }
+        gates.remove(&id);
+        Ok(())
+    }
+
     pub fn bind(&self, id: Uuid, sandbox: Sandbox) -> GuardResult<()> {
         let gate = self.gate(id)?;
         let mut network = gate

@@ -96,3 +96,17 @@ Use the reader credential over verified TLS to retrieve `GET /v1/release-evidenc
 ## Emergency VM shutdown
 
 Use `sudo /opt/alethic-guard/current/venv/bin/alethic-guard workload emergency-terminate WORKLOAD_ID` when the ordinary operator queue is busy and the managed VM needs to stop. Check `shutdown` separately from `broker_cutoff`. Follow the [revocation and recovery procedure](REVOCATION.md) to reconcile the normal journal and release the fence.
+
+## Removing a workload
+
+Every start creates a private overlay disk under `/var/lib/alethic-guard/run`, and a release leaves it in place. To reclaim the space and drop the enrollment, release the workload and then run:
+
+```sh
+sudo /opt/alethic-guard/current/venv/bin/alethic-guard workload remove WORKLOAD_ID
+```
+
+This deletes all of that workload's overlay disks, including anything the guest wrote to them, and its enrollment. Copy out what you need first. The workload's journal is kept and `evidence export` still works with its ID. Removal is refused unless the workload is released (`READY`) and its VM is verified absent.
+
+## Growth
+
+The daemon journal and the controller's decision store are append-only and are never pruned. A mediated workload can make at most one request a second, and each admitted request adds four journal events and three controller records. Decision time no longer depends on the size of the controller store. Watch the size of `/var/lib/alethic-guard/state` and `/var/lib/alethic-guard/controller` on a long-lived host; Guard has no rotation yet.

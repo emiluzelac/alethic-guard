@@ -62,6 +62,9 @@ enum Request {
     Release {
         id: Uuid,
     },
+    Remove {
+        id: Uuid,
+    },
     BrokerPrepare {
         request: GuestRequest,
     },
@@ -257,6 +260,38 @@ impl Config {
     }
 }
 
+/// Delete the private overlay disks left by every launch of one workload.
+/// Nothing else removes them: each start creates a new one and a release
+/// only forgets its path.
+fn remove_overlays(run: &Path, id: Uuid) -> GuardResult<usize> {
+    secure_directory(run)?;
+    let prefix = format!("{id}-");
+    let mut removed = 0;
+    for entry in fs::read_dir(run)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(generation) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(&prefix))
+            .and_then(|rest| rest.strip_suffix(".qcow2"))
+        else {
+            continue;
+        };
+        if generation.is_empty()
+            || !generation.bytes().all(|byte| byte.is_ascii_digit())
+            || !entry.file_type()?.is_file()
+        {
+            continue;
+        }
+        fs::remove_file(entry.path())?;
+        removed += 1;
+    }
+    if removed > 0 {
+        fs::File::open(run)?.sync_all()?;
+    }
+    Ok(removed)
+}
+
 fn broker_request(
     req: Request,
     registry: &mut Registry,
@@ -324,7 +359,8 @@ fn attach_gateway(
     fences: &Fences,
 ) -> GuardResult<()> {
     if let Err(error) = fences.with_open(item.enrollment.id, || Ok(())) {
-        let _ = Lifecycle::new(registry, &Libvirt).contain(item.enrollment.id, true);
+        let _ =
+            Lifecycle::new(registry, &Libvirt).contain_because(item.enrollment.id, "FENCE_CLOSED");
         return Err(error);
     }
     if !item.enrollment.broker {
@@ -338,7 +374,8 @@ fn attach_gateway(
                 Err(error) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = Lifecycle::new(registry, &Libvirt).contain(item.enrollment.id, true);
+                    let _ = Lifecycle::new(registry, &Libvirt)
+                        .contain_because(item.enrollment.id, "GATEWAY_BIND_FAILED");
                     return Err(error);
                 }
             };
@@ -367,7 +404,8 @@ fn attach_gateway(
             Ok(())
         }
         Err(error) => {
-            let _ = Lifecycle::new(registry, &Libvirt).contain(item.enrollment.id, true);
+            let _ = Lifecycle::new(registry, &Libvirt)
+                .contain_because(item.enrollment.id, "GATEWAY_START_FAILED");
             Err(error)
         }
     }
@@ -446,7 +484,7 @@ fn handle(
         Request::Pause { id } => {
             let row = lifecycle.pause(id)?;
             if let Err(error) = broker::stop(registry, Some(id)) {
-                let _ = Lifecycle::new(registry, &vm).contain(id, true);
+                let _ = Lifecycle::new(registry, &vm).contain_because(id, "GATEWAY_STOP_FAILED");
                 return Err(error);
             }
             registry.recover_workload_effects(Some(id))?;
@@ -502,6 +540,19 @@ fn handle(
                 Some((id, "WORKLOAD_RELEASED", "VERIFIED")),
             )
         }
+        Request::Remove { id } => {
+            lifecycle.verify_removable(id)?;
+            fences.with_open(id, || Ok(()))?;
+            if !registry.bindings(Some(id))?.is_empty() {
+                return Err("workload still has a gateway binding".into());
+            }
+            // Disks first: if this stops part way the workload is still
+            // enrolled and the request can be repeated.
+            let overlays = remove_overlays(&config.data.join("run"), id)?;
+            registry.remove(id)?;
+            fences.forget(id)?;
+            return Ok(json!({"id": id, "mode": "REMOVED", "overlays_removed": overlays}));
+        }
         Request::ReapGateway {
             id,
             generation,
@@ -527,11 +578,13 @@ fn handle(
             (registry.effect_status(id, request)?, None)
         }
         Request::EvidencePage { id, after } => {
-            registry.get(id)?.ok_or("unmanaged workload")?;
-            (
-                json!({"events": registry.observation_page(id, after)?}),
-                None,
-            )
+            // A removed workload keeps its journal, so it is found by its
+            // events once its enrollment is gone.
+            let events = registry.observation_page(id, after)?;
+            if events.is_empty() && after == 0 && registry.get(id)?.is_none() {
+                return Err("unmanaged workload".into());
+            }
+            (json!({"events": events}), None)
         }
         _ => return Err("broker operations require a bound gateway identity".into()),
     };
@@ -541,7 +594,7 @@ fn handle(
                 let _ = fences.cutoff(id, |sandbox| {
                     sandbox.map_or(Ok(()), alethic_guardd::network::Sandbox::seal)
                 });
-                let _ = Lifecycle::new(registry, &vm).contain(id, true);
+                let _ = Lifecycle::new(registry, &vm).contain_because(id, "RECORD_FAILED");
             }
             return Err(error);
         }
