@@ -18,4 +18,6 @@ Each prints one `PASS` line per check and a final `RESULT` line with the commit 
 
 `mediated.py` runs the real daemon, gateway and controller. `gateway-wrapper` stands in for the guest: it becomes the real gateway process and a helper writes one guest request on the channel. There is no collector, so an admitted effect ends `FAILED`. It checks that the controller refuses when it has no installed policy and admits when it has; that a guest request queued behind a slow operator command (hashing a 1.2 GB image) is served; and that a purge also removes the controller's decision records.
 
+Run it on an idle host, and not straight after the image build. Guard gives each libvirt call two or three seconds; under load they time out, a containment is journaled with outcome `UNKNOWN`, the workload stays `CONTAINING` and refuses release until `terminate` is repeated, and a start can fail. That happened twice on 2026-11-28, both times right after a build. It is Guard reporting what it could not observe, and the lifecycle script repeats `terminate` when it sees it.
+
 First run: 2026-11-28, Ubuntu 24.04 userspace on Linux 7.0.0-42-generic, Intel KVM, libvirt 10.0.0, QEMU 8.2.2.

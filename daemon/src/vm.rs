@@ -625,9 +625,7 @@ fn qemu_process_absent(id: Uuid) -> GuardResult<bool> {
             Ok(buf) => buf,
             // A process that exits between the directory listing and the
             // read is gone either way: its entry has vanished (ENOENT) or the
-            // read reports ESRCH. Treating ESRCH as a failed observation made
-            // a just-destroyed VM's shutdown come back UNKNOWN now and then
-            // (seen once in nine runs on real KVM, 2026-11-28).
+            // read reports ESRCH. Neither is a failed observation.
             Err(err)
                 if err.kind() == std::io::ErrorKind::NotFound
                     || err.raw_os_error() == Some(libc::ESRCH) =>
