@@ -142,6 +142,23 @@ class _Store(SqliteStore):
             return removed
 
 
+    def purge_decisions(self, workload_id, trace_ids):
+        """Delete the records of the named decisions, if they are this workload's."""
+        if not trace_ids:
+            return 0
+        marks = ",".join("?" * len(trace_ids))
+        with self._lock:
+            removed = self._conn.execute(
+                "DELETE FROM records WHERE trace_id IN ("
+                " SELECT trace_id FROM records WHERE slot='actions'"
+                f" AND trace_id IN ({marks})"
+                " AND json_extract(payload, '$.workload_id')=?)",
+                (*trace_ids, workload_id),
+            ).rowcount
+            self._conn.commit()
+            return removed
+
+
 class AlethicAdapter:
     def __init__(self, store_path: Path):
         self.store = _Store(str(store_path))

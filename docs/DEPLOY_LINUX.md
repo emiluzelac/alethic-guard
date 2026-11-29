@@ -60,7 +60,7 @@ sudo systemctl restart alethic-guardd.service
 
 The mediated operator socket parent must permit traversal by the dedicated gateway users. The socket is limited by owner/group and peer credentials. Guard creates a second socket at `operator.sock.emergency`, with mode `0600` and a host-root peer check, for `workload cutoff`. During startup, the daemon stops and reconciles any gateway from a previous incarnation before admitting new work. Rotate the root-owned configuration and requalify if you change the collector address, TLS trust, guest image, or backend. See [the lab instructions](../tests/lab/README.md).
 
-The daemon serves each operator-socket connection on its own thread, up to 64 at a time, and changes workload state one request at a time. Reading whole images to verify them, which `create`, `start`, `resume` and `release` do and which takes seconds per gigabyte, happens before a request takes its turn, so it does not delay another workload's gateway. A `virsh` call that hangs still does, for the two or three seconds Guard allows it.
+The daemon serves each operator-socket connection on its own thread, up to 64 at a time, and changes workload state one request at a time. Reading whole images to verify them, which `create`, `start`, `resume` and `release` do and which takes seconds per gigabyte, happens before a request takes its turn, so it does not delay another workload's gateway. When its turn comes the request checks that the files are still the ones that were read. A `virsh` call that hangs still does, for the two or three seconds Guard allows it.
 
 ## Release evidence staging
 
@@ -119,9 +119,9 @@ Space is reclaimed one workload at a time, and only against proof that its journ
 alethic-guard evidence export WORKLOAD_ID --output evidence.jsonl
 alethic-guard evidence verify evidence.jsonl --write-checkpoint head.json
 # copy evidence.jsonl and head.json off the host, then:
-sudo /opt/alethic-guard/current/venv/bin/alethic-guard evidence purge WORKLOAD_ID --checkpoint head.json
+sudo /opt/alethic-guard/current/venv/bin/alethic-guard evidence purge WORKLOAD_ID --export evidence.jsonl
 ```
 
-For a removed workload the checkpoint must name the journal's last event, which is the removal record, and the journal is deleted whole. The daemon then asks the controller to delete that workload's decision records and reports the count, or `null` if the controller did not answer within three seconds (it still finishes the deletion).
+The purge verifies the file again and tells the daemon where it starts and ends. The daemon refuses a file that does not start where the journal starts. For a removed workload the file must end with the journal's last event, which is the removal record, and the journal is deleted whole; `--checkpoint head.json` is accepted in place of the file for a removed workload. The daemon then asks the controller to delete that workload's decision records and reports the count, or `null` if the controller did not answer within three seconds (it still finishes the deletion).
 
-For a workload that is still enrolled, the same three commands shorten its journal while it runs. The daemon deletes the events before the one the checkpoint names, keeps that event as the first, and records the purge in the journal. Keep every export and its checkpoint: the next export starts at that event, and `evidence verify next.jsonl --checkpoint head.json` shows that it continues the previous one. The controller's decision records for an enrolled workload are not reduced this way; they go when the workload is removed and purged.
+For a workload that is still enrolled, the same three commands shorten its journal while it runs. The daemon deletes the events before the file's last one, keeps that event as the first, and records the purge in the journal. It also has the controller delete its records of the decisions those events referred to, and reports the count. Keep every export and its checkpoint: the next export starts at that event, and `evidence verify next.jsonl --checkpoint head.json` shows that it continues the previous one. Verify the next export with `--checkpoint head.json`, the checkpoint of the previous one.

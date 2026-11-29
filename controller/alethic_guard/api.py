@@ -52,6 +52,13 @@ def serve(path: Path, store: Path, policy_directory: Path) -> None:
                     request = json.loads(frame)
                     if request == {"op": "ping"}:
                         result = {"ok": True, "session": session}
+                    elif set(request) == {"op", "workload_id", "trace_ids"} and request["op"] == "purge":
+                        # Sent by the daemon after it has purged the exported
+                        # journal events that referred to these decisions of a
+                        # workload that is still enrolled.
+                        workload = str(UUID(request["workload_id"]))
+                        traces = [str(UUID(trace)) for trace in request["trace_ids"]]
+                        result = {"ok": True, "records_removed": adapter.store.purge_decisions(workload, traces)}
                     elif set(request) == {"op", "workload_id"} and request["op"] == "purge":
                         # Sent by the daemon (root; checked above) after it has
                         # purged the exported journal of a removed workload.

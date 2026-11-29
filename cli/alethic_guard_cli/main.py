@@ -85,12 +85,20 @@ def _workload(args: argparse.Namespace) -> dict:
 
 def _evidence(args: argparse.Namespace) -> dict:
     if args.verb == "purge":
-        checkpoint = json.loads(args.checkpoint.read_bytes())
+        first = None
+        if args.export:
+            # Verified here, so the daemon learns where the export starts and
+            # can refuse one that has lost its beginning.
+            verification = verify_file(args.export)
+            checkpoint, first = verification.checkpoint, verification.first_sequence
+        else:
+            checkpoint = json.loads(args.checkpoint.read_bytes())
         if set(checkpoint) != {"workload_id", "sequence", "event_hash"} or checkpoint["workload_id"] != str(args.id):
             raise ValueError("checkpoint does not belong to this workload")
         return daemon_call(args.socket, {
             "command": "evidence_purge", "id": str(args.id),
             "sequence": checkpoint["sequence"], "event_hash": checkpoint["event_hash"],
+            "first_sequence": first,
         })
     if args.verb == "export":
         sequence = count = 0
@@ -150,10 +158,12 @@ def main(argv: list[str] | None = None) -> int:
     export.add_argument("--output", type=Path, required=True)
     purge = evidence.add_parser("purge")
     purge.add_argument("id", type=uuid.UUID)
-    purge.add_argument("--checkpoint", type=Path, required=True,
-                       help="checkpoint written by 'evidence verify' on an export: the journal's "
-                            "last event for a removed workload; for an enrolled one, the event "
-                            "to keep as the first")
+    proof = purge.add_mutually_exclusive_group(required=True)
+    proof.add_argument("--export", type=Path,
+                       help="the exported journal, copied off the host; everything before its last "
+                            "event is deleted (all of it for a removed workload)")
+    proof.add_argument("--checkpoint", type=Path,
+                       help="for a removed workload only: head checkpoint written by 'evidence verify'")
     verify = evidence.add_parser("verify")
     verify.add_argument("file", type=Path)
     verify.add_argument("--checkpoint", type=Path)

@@ -81,7 +81,27 @@ def test_purge_sends_the_checkpoint_head_and_refuses_another_workloads(tmp_path,
 
     checkpoint.write_text(json.dumps({"workload_id": WORKLOAD, "sequence": 7, "event_hash": "sha256:h"}))
     assert main.main(arguments) == 0
-    assert calls == [{"command": "evidence_purge", "id": WORKLOAD, "sequence": 7, "event_hash": "sha256:h"}]
+    assert calls == [{"command": "evidence_purge", "id": WORKLOAD, "sequence": 7, "event_hash": "sha256:h",
+                      "first_sequence": None}]
     assert json.loads(capsys.readouterr().out) == {
         "id": WORKLOAD, "events_removed": 7, "controller_records_removed": None,
     }
+
+
+def test_purge_from_an_export_says_where_the_export_starts(tmp_path, monkeypatch, capsys):
+    import hashlib
+    calls = []
+    monkeypatch.setattr(main, "daemon_call", lambda path, request, timeout=None: calls.append(request) or {})
+    events, prior = [], "sha256:" + "a" * 64
+    for sequence in (4, 5):
+        event = {"sequence": sequence, "workload_id": WORKLOAD, "prev_event_hash": prior, "event_hash": ""}
+        prior = event["event_hash"] = "sha256:" + hashlib.sha256(
+            json.dumps(event, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        events.append(event)
+    export = tmp_path / "evidence.jsonl"
+    export.write_text("".join(json.dumps(event) + "\n" for event in events))
+
+    assert main.main(["--socket", str(tmp_path / "operator.sock"), "evidence", "purge", WORKLOAD,
+                      "--export", str(export)]) == 0
+    assert calls == [{"command": "evidence_purge", "id": WORKLOAD, "sequence": 5, "event_hash": prior,
+                      "first_sequence": 4}]
