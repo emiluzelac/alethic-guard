@@ -248,6 +248,35 @@ pub fn controller_purge(config: &CollectorConfig, workload: Uuid) -> GuardResult
     Ok(response.records_removed)
 }
 
+/// Ask the controller to drop named decisions of a workload that is still
+/// enrolled, after the journal events that referred to them were purged.
+/// The controller deletes only those that belong to this workload.
+pub fn controller_purge_decisions(
+    config: &CollectorConfig,
+    workload: Uuid,
+    decisions: &[String],
+) -> GuardResult<u64> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Purged {
+        ok: bool,
+        records_removed: u64,
+    }
+    let mut removed = 0;
+    // A controller frame holds 16 KiB; a decision ID is 36 characters.
+    for chunk in decisions.chunks(256) {
+        let response: Purged = controller_call(
+            config,
+            &json!({"op": "purge", "workload_id": workload, "trace_ids": chunk}),
+        )?;
+        if !response.ok {
+            return Err("controller refused the purge".into());
+        }
+        removed += response.records_removed;
+    }
+    Ok(removed)
+}
+
 pub fn prepare(
     registry: &mut Registry,
     config: &CollectorConfig,

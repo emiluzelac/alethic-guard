@@ -169,8 +169,9 @@ for id in (third, big):
 # D. the journal of a workload that is still running is shortened against an export
 evs, exported = events(fourth)
 head = guard("evidence", "verify", str(exported), "--write-checkpoint", "/tmp/head4.json")
-purged = guard("evidence", "purge", fourth, "--checkpoint", "/tmp/head4.json")
+purged = guard("evidence", "purge", fourth, "--export", str(exported))
 assert purged["events_removed"] == len(evs) - 1 and purged["kept_from"] == evs[-1]["sequence"], purged
+assert purged["controller_records_removed"] == 3, purged   # the one decision the deleted events referred to
 rest, continued = events(fourth)
 assert [e["sequence"] for e in rest] == [evs[-1]["sequence"], evs[-1]["sequence"] + 1], rest
 assert rest[0]["event_hash"] == evs[-1]["event_hash"]
@@ -179,6 +180,7 @@ tied = guard("evidence", "verify", str(continued), "--checkpoint", "/tmp/head4.j
 assert (tied["coverage"], tied["first_sequence"]) == ("CHECKPOINT_PREFIX", evs[-1]["sequence"]), tied
 assert guard("workload", "status", fourth)["mode"] == "RUNNING"
 record("running_workload_journal_shortened", events_removed=purged["events_removed"], kept_from=purged["kept_from"],
+       controller_records_removed=purged["controller_records_removed"],
        continuation=tied["coverage"])
 guard("workload", "terminate", fourth); guard("workload", "release", fourth)
 

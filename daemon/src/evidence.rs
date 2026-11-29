@@ -125,6 +125,16 @@ pub fn page(conn: &Connection, workload: Uuid, after: u64) -> GuardResult<Vec<Ev
     rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
 }
 
+/// What a purge took out of the journal.
+#[derive(Debug)]
+pub struct Purged {
+    pub events: u64,
+    /// The controller decisions the deleted events referred to, for an
+    /// enrolled workload. Empty for a removed one, whose decisions the
+    /// controller deletes by workload.
+    pub decisions: Vec<String>,
+}
+
 impl crate::lifecycle::Registry {
     /// Delete journal events that have been copied out.
     ///
@@ -138,9 +148,21 @@ impl crate::lifecycle::Registry {
     /// the chain continues from it, and it ties what is left to the export,
     /// whose last verified event it is. The purge is itself journaled.
     ///
+    /// `first_sequence` is where the caller's export starts. It must be
+    /// where the journal starts: an export that lost its beginning verifies
+    /// like a journal shortened earlier, and would otherwise pass for a copy
+    /// of events it does not contain. An enrolled workload's purge requires
+    /// it; for a removed one it is checked when given.
+    ///
     /// The append-only trigger is lifted inside the same transaction and is
     /// back before it commits.
-    pub fn purge_journal(&mut self, id: Uuid, sequence: u64, event_hash: &str) -> GuardResult<u64> {
+    pub fn purge_journal(
+        &mut self,
+        id: Uuid,
+        sequence: u64,
+        event_hash: &str,
+        first_sequence: Option<u64>,
+    ) -> GuardResult<Purged> {
         let enrolled = self.get(id)?;
         let txn = self
             .conn
@@ -154,14 +176,23 @@ impl crate::lifecycle::Registry {
                 )
                 .optional()?)
         };
-        let last: Option<u64> = txn.query_row(
-            "SELECT MAX(sequence) FROM events WHERE workload = ?1",
+        let ends: (Option<u64>, Option<u64>) = txn.query_row(
+            "SELECT MIN(sequence), MAX(sequence) FROM events WHERE workload = ?1",
             [id.to_string()],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let Some(last) = last else {
+        let (Some(first), Some(last)) = ends else {
             return Err("no journal for this workload".into());
         };
+        if first_sequence.is_some_and(|start| start != first) {
+            return Err("the export does not start where this workload's journal starts".into());
+        }
+        if enrolled.is_some() && first_sequence.is_none() {
+            return Err(
+                "purging an enrolled workload's journal requires the export, not only a checkpoint"
+                    .into(),
+            );
+        }
         let named = hash_at(sequence)?.is_some_and(|hash| hash == event_hash);
         let delete = if enrolled.is_some() {
             if !named {
@@ -174,6 +205,16 @@ impl crate::lifecycle::Registry {
             }
             "DELETE FROM events WHERE workload = ?1 AND sequence <= ?2"
         };
+        let mut decisions = std::collections::BTreeSet::new();
+        if enrolled.is_some() {
+            let mut query =
+                txn.prepare("SELECT body FROM events WHERE workload = ?1 AND sequence < ?2")?;
+            let mut rows = query.query(params![id.to_string(), sequence])?;
+            while let Some(row) = rows.next()? {
+                let event: Event = serde_json::from_str(&row.get::<_, String>(0)?)?;
+                decisions.extend(event.decision_id);
+            }
+        }
         txn.execute_batch("DROP TRIGGER events_no_delete;")?;
         let removed = txn.execute(delete, params![id.to_string(), sequence])?;
         if enrolled.is_none() {
@@ -198,7 +239,10 @@ impl crate::lifecycle::Registry {
             )?;
         }
         txn.commit()?;
-        Ok(u64::try_from(removed)?)
+        Ok(Purged {
+            events: u64::try_from(removed)?,
+            decisions: decisions.into_iter().collect(),
+        })
     }
 
     pub fn observation_page(&self, workload: Uuid, after: u64) -> GuardResult<Vec<Event>> {

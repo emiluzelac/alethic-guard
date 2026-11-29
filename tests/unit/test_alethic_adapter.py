@@ -159,3 +159,20 @@ def test_purge_removes_one_workloads_decisions_only(tmp_path: Path):
     assert adapter.store.get(survivor.action_id) is not None
     assert adapter.store.purge_workload(gone.workload_id) == 0
     assert adapter.evaluate_action(action(), snapshot).ok
+
+
+def test_purge_of_named_decisions_touches_only_those_of_that_workload(tmp_path: Path):
+    adapter = AlethicAdapter(tmp_path / "kernel.sqlite3")
+    mine, other = action(), action()
+    snapshot = PolicySnapshot(mine.policy_digest, mine.target, PUBLISH)
+    old = adapter.evaluate_action(mine, snapshot)
+    recent = adapter.evaluate_action(replace(mine, request_id=str(uuid4())), snapshot)
+    foreign = adapter.evaluate_action(other, snapshot)
+
+    # Another workload's decision is not deleted even when it is named.
+    assert adapter.store.purge_decisions(mine.workload_id, [old.trace_id, foreign.trace_id]) == 3
+    assert adapter.store.get(old.action_id) is None and adapter.store.get(old.evidence_id) is None
+    assert adapter.store.get(recent.action_id) is not None
+    assert adapter.store.get(foreign.action_id) is not None
+    assert adapter.store.purge_decisions(mine.workload_id, []) == 0
+    assert adapter.store.purge_decisions(mine.workload_id, [old.trace_id]) == 0

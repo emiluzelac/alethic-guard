@@ -239,10 +239,33 @@ fn an_enrolled_journal_is_shortened_up_to_a_named_event_and_says_so() {
     let before = registry.observation_page(id, 0).unwrap();
     let third = &before[2];
 
-    assert!(registry.purge_journal(id, 3, "sha256:wrong").is_err());
-    assert!(registry.purge_journal(id, 9, &third.event_hash).is_err());
+    assert!(
+        registry
+            .purge_journal(id, 3, "sha256:wrong", Some(1))
+            .is_err()
+    );
+    assert!(
+        registry
+            .purge_journal(id, 9, &third.event_hash, Some(1))
+            .is_err()
+    );
     assert_eq!(registry.observation_page(id, 0).unwrap().len(), 4);
-    assert_eq!(registry.purge_journal(id, 3, &third.event_hash).unwrap(), 2);
+    // Only against an export, and only one that starts where the journal does.
+    assert!(
+        registry
+            .purge_journal(id, 3, &third.event_hash, None)
+            .is_err()
+    );
+    assert!(
+        registry
+            .purge_journal(id, 3, &third.event_hash, Some(2))
+            .is_err()
+    );
+    let purged = registry
+        .purge_journal(id, 3, &third.event_hash, Some(1))
+        .unwrap();
+    assert_eq!(purged.events, 2);
+    assert!(purged.decisions.is_empty());
 
     // The named event is now the first; the chain runs on from it and ends
     // with the record of the purge.
@@ -256,7 +279,15 @@ fn an_enrolled_journal_is_shortened_up_to_a_named_event_and_says_so() {
     assert_eq!(kept[2].prev_event_hash, kept[1].event_hash);
 
     // Asking again removes nothing and journals nothing; appends still work.
-    assert_eq!(registry.purge_journal(id, 3, &third.event_hash).unwrap(), 0);
+    assert!(
+        registry
+            .purge_journal(id, 3, &third.event_hash, Some(1))
+            .is_err()
+    );
+    let again = registry
+        .purge_journal(id, 3, &third.event_hash, Some(3))
+        .unwrap();
+    assert_eq!(again.events, 0);
     registry
         .record_host_observation(id, "HOST_NETWORK_OBSERVED", "VERIFIED")
         .unwrap();
@@ -288,24 +319,36 @@ fn a_removed_journal_is_purged_only_whole_and_against_its_head() {
 
     let (sequence, hash) = head(&registry);
     // Still enrolled: nothing precedes the named event, so nothing goes.
-    assert_eq!(registry.purge_journal(id, sequence, &hash).unwrap(), 0);
+    let none = registry
+        .purge_journal(id, sequence, &hash, Some(1))
+        .unwrap();
+    assert_eq!(none.events, 0);
     assert_eq!(registry.observation_page(id, 0).unwrap().len(), 1);
     registry.remove(id).unwrap();
     // The export predates the removal record, so it is not complete.
-    assert!(registry.purge_journal(id, sequence, &hash).is_err());
+    assert!(registry.purge_journal(id, sequence, &hash, None).is_err());
     let (sequence, hash) = head(&registry);
+    // Nor is one that lost its beginning.
     assert!(
         registry
-            .purge_journal(id, sequence, "sha256:wrong")
+            .purge_journal(id, sequence, &hash, Some(2))
+            .is_err()
+    );
+    assert!(
+        registry
+            .purge_journal(id, sequence, "sha256:wrong", None)
             .is_err()
     );
     assert_eq!(
-        registry.purge_journal(id, sequence, &hash).unwrap(),
+        registry
+            .purge_journal(id, sequence, &hash, None)
+            .unwrap()
+            .events,
         sequence
     );
 
     assert!(registry.observation_page(id, 0).unwrap().is_empty());
-    assert!(registry.purge_journal(id, sequence, &hash).is_err());
+    assert!(registry.purge_journal(id, sequence, &hash, None).is_err());
     // Another workload's journal is untouched and the journal is append-only again.
     assert_eq!(registry.observation_page(other.id, 0).unwrap().len(), 1);
     registry

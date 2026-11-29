@@ -109,6 +109,8 @@ enum Request {
         id: Uuid,
         sequence: u64,
         event_hash: String,
+        #[serde(default)]
+        first_sequence: Option<u64>,
     },
 }
 
@@ -321,7 +323,40 @@ enum Prepared {
     Nothing,
     Enrollment(Box<Enrolled>),
     Launch(Enrolled, Result<Staged, String>),
-    Artifacts(Enrolled, Result<(), String>),
+    Artifacts(Enrolled, Result<Identity, String>),
+}
+
+/// Which files were read when a workload's images were verified. A file that
+/// is replaced or written afterwards differs in one of these.
+type Identity = Vec<(u64, u64, u64, i64, i64, i64, i64)>;
+
+fn identity(row: &Workload) -> GuardResult<Identity> {
+    let a = &row.enrollment;
+    std::iter::once(&a.image)
+        .chain(&a.input)
+        .map(|path| {
+            let meta = fs::symlink_metadata(path)?;
+            Ok((
+                meta.dev(),
+                meta.ino(),
+                meta.size(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+            ))
+        })
+        .collect()
+}
+
+/// Verify a workload's images and say which files that was true of.
+fn verified(config: &Config, row: &Workload) -> GuardResult<Identity> {
+    let before = identity(row)?;
+    config.validate_enrolled(row)?;
+    if identity(row)? != before {
+        return Err("policy or base image changed since enrollment".into());
+    }
+    Ok(before)
 }
 
 fn prepare(
@@ -374,18 +409,14 @@ fn prepare(
         },
         Request::Resume { id } => match enrolled(*id)? {
             Some(row) if row.mode == Mode::Paused => {
-                // Where the files are is checked first: a path that is no
-                // longer an approved regular file must not be read at all.
-                let checked = config.validate_enrolled(&row).map_err(text);
+                let checked = verified(config, &row).map_err(text);
                 Prepared::Artifacts(row.enrollment, checked)
             }
             _ => Prepared::Nothing,
         },
         Request::Release { id } => match enrolled(*id)? {
             Some(row) if matches!(row.mode, Mode::Contained | Mode::Terminated) => {
-                // Where the files are is checked first: a path that is no
-                // longer an approved regular file must not be read at all.
-                let checked = config.validate_enrolled(&row).map_err(text);
+                let checked = verified(config, &row).map_err(text);
                 Prepared::Artifacts(row.enrollment, checked)
             }
             _ => Prepared::Nothing,
@@ -401,7 +432,12 @@ impl Prepared {
         match self {
             Prepared::Artifacts(enrollment, checked) if *enrollment == row.enrollment => {
                 config.validate_installed(row)?;
-                checked.clone().map_err(Into::into)
+                // The contents were read before this request's turn came.
+                // They still count only for the very files that were read.
+                if identity(row)? != checked.clone()? {
+                    return Err("policy or base image changed since enrollment".into());
+                }
+                Ok(())
             }
             _ => config.validate_enrolled(row),
         }
@@ -731,19 +767,28 @@ fn handle(
             id,
             sequence,
             event_hash,
+            first_sequence,
         } => {
             let enrolled = registry.get(id)?.is_some();
-            let removed = registry.purge_journal(id, sequence, &event_hash)?;
+            let purged = registry.purge_journal(id, sequence, &event_hash, first_sequence)?;
+            let removed = purged.events;
             if enrolled {
                 eprintln!(
                     "journal of enrolled workload {id} purged before event {sequence} \
                      ({event_hash}): {removed} events"
                 );
-                // Its decisions stay with the controller: a permit may be
-                // outstanding, and they are removed with the workload.
+                // The controller keeps a decision only as a record; nothing
+                // reads it again once the daemon holds the permit. Those the
+                // deleted events referred to go with them. Any left behind by
+                // a failure here go when the workload is removed and purged.
+                let controller = config.collector.as_ref().and_then(|collector| {
+                    broker::controller_purge_decisions(collector, id, &purged.decisions)
+                        .map_err(|error| eprintln!("controller purge for {id}: {error}"))
+                        .ok()
+                });
                 return Ok(
                     json!({"id": id, "events_removed": removed, "kept_from": sequence,
-                                 "controller_records_removed": null}),
+                           "controller_records_removed": controller}),
                 );
             }
             eprintln!(

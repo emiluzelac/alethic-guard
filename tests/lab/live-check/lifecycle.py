@@ -113,7 +113,11 @@ refused = guard("evidence", "purge", id, "--checkpoint", "/tmp/stale.json", ok=F
 live_evs, live_file = events(other)
 guard("evidence", "verify", str(live_file), "--write-checkpoint", "/tmp/live-head.json")
 # An enrolled workload's journal is shortened, never emptied: the named event stays.
-shortened = guard("evidence", "purge", other, "--checkpoint", "/tmp/live-head.json")
+needs_export = guard("evidence", "purge", other, "--checkpoint", "/tmp/live-head.json", ok=False)
+beheaded = Path("/tmp/beheaded.jsonl"); beheaded.write_text("".join(live_file.read_text().splitlines(True)[1:]))
+refused_beheaded = guard("evidence", "purge", other, "--export", str(beheaded), ok=False)
+assert len(events(other)[0]) == len(live_evs)
+shortened = guard("evidence", "purge", other, "--export", str(live_file))
 assert shortened["events_removed"] == len(live_evs) - 1 and shortened["kept_from"] == live_evs[-1]["sequence"], shortened
 Path("/tmp/forged.json").write_text(json.dumps(dict(json.loads(Path("/tmp/live-head.json").read_text()), event_hash="sha256:" + "0" * 64)))
 refused_live = guard("evidence", "purge", other, "--checkpoint", "/tmp/forged.json", ok=False)
@@ -122,7 +126,8 @@ assert purged["events_removed"] == len(evs) and purged["controller_records_remov
 gone = guard("evidence", "export", id, "--output", "/tmp/gone.jsonl", ok=False)
 assert [e["sequence"] for e in events(other)[0]][0] == live_evs[-1]["sequence"]
 record("purge_whole_journal_against_head", events=len(evs), coverage=verification["coverage"],
-       refused_stale_checkpoint=refused, enrolled_kept_from=shortened["kept_from"], refused_forged_checkpoint=refused_live, after=gone)
+       refused_stale_checkpoint=refused, enrolled_kept_from=shortened["kept_from"], refused_forged_checkpoint=refused_live, refused_checkpoint_alone=needs_export,
+       refused_export_without_its_beginning=refused_beheaded, after=gone)
 
 # 5. daemon killed with a VM running: restart contains it and says why
 daemon.send_signal(signal.SIGKILL); daemon.wait()
