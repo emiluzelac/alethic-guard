@@ -4,7 +4,7 @@ A quick check that a build of Guard works against real KVM, libvirt and QEMU, in
 
 ```sh
 docker build -f tests/lab/live-check/Dockerfile -t guard-live-check .
-run="docker run --rm --init --device /dev/kvm --cap-add SYS_ADMIN --cap-add NET_ADMIN \
+run="docker run --rm --init --device /dev/kvm --cap-add SYS_ADMIN --cap-add NET_ADMIN --cap-add SYS_PTRACE \
   --security-opt apparmor=unconfined --security-opt seccomp=unconfined \
   --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1 \
   --cpus 3 --memory 6g --pids-limit 2000 guard-live-check"
@@ -14,9 +14,15 @@ $run /venv/bin/python /lab2.py    # mediated path
 
 Each prints one `PASS` line per check and a final `RESULT` line with the commit and host kernel, and fails on the first check that does not hold. The container needs `SYS_ADMIN` and `NET_ADMIN` and runs without AppArmor and seccomp confinement, because libvirt and Guard's gateway sandbox create network namespaces and firewall rules inside it. Run it only on a host where that is acceptable.
 
-`lifecycle.py` uses a firmware-only VM: start; a containment Guard starts by itself and its journal entry; `workload remove` and its overlay disks; `evidence purge` and its refusals; a killed daemon and the reconciliation on restart.
+`lifecycle.py` uses a firmware-only VM: start; a containment Guard starts by itself and its journal entry; `workload remove` and its overlay disks; `evidence purge` for a removed and for an enrolled workload, and its refusals; a killed daemon and the reconciliation on restart.
 
-`mediated.py` runs the real daemon, gateway and controller. `gateway-wrapper` stands in for the guest: it becomes the real gateway process and a helper writes one guest request on the channel. There is no collector, so an admitted effect ends `FAILED`. It checks that the controller refuses when it has no installed policy and admits when it has; that a guest request queued behind a slow operator command (hashing a 1.2 GB image) is served; and that a purge also removes the controller's decision records.
+`mediated.py` runs the real daemon, gateway and controller. `gateway-wrapper` stands in for the guest: it becomes the real gateway process and a helper writes one guest request on the channel. There is no collector, so an admitted effect ends `FAILED`. It checks that:
+
+- the controller refuses when it has no installed policy and admits when it has;
+- a guest request is answered at once while the daemon is hashing a 1.2 GB image for another workload's `create` and `start`;
+- the journal of a running workload is shortened by `evidence purge`, and the next export verifies as its continuation;
+- a purge after removal also removes the controller's decision records;
+- a redemption is not admitted once its gateway has stopped waiting. For this one `strace` delays the gateway's calls to the daemon by half a second so that the daemon can be stopped between a permit and its redemption, which is why the container needs `SYS_PTRACE`.
 
 Keep `--init`. Without it the script is process 1 of the container and never reaps the QEMU processes that libvirt leaves behind when a VM is destroyed. libvirt then waits on a process that has already exited, Guard's two- and three-second libvirt calls time out, containments are journaled `UNKNOWN`, and starts fail. That is a property of the container, not of Guard; it cost three wrong diagnoses on 2026-11-28.
 

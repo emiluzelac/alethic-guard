@@ -1,9 +1,10 @@
 """Live check of the mediated path: real daemon, real gateway, real controller, real KVM VM. Disposable container only."""
-import json, os, pwd, signal, subprocess, threading, time
+import json, os, pwd, signal, sqlite3, subprocess, threading, time
 from pathlib import Path
 
 GUARD = "/venv/bin/alethic-guard"
 DAEMON = "/src/daemon/target/release/alethic-guardd"
+GATEWAY = "/src/gateway/target/release/alethic-guard-gateway"
 DATA = Path("/var/lib/alethic-guard")
 POLICIES = Path("/etc/alethic-guard/policies")
 CONTROLLER = DATA / "controller"
@@ -121,35 +122,108 @@ assert chain == [("GOVERNANCE_DECISION", "GOVERNED_COMMITTED"), ("PERMIT_ISSUED"
                  ("EFFECT_STARTED", "ADMITTED"), ("EFFECT_FAILED", "FAILED")], (chain, reply)
 assert reply["reply"] == {"outcome": "FAILED"}, reply
 record("controller_admits_with_installed_policy", guest=reply["reply"], journal=[t for t, _ in chain])
+unhindered = reply["seconds"]   # about 3 s: the gateway's wait for a collector that is not there
 guard("workload", "terminate", second); guard("workload", "release", second)
 
-# C. a guest request queued behind a slow operator command is served, not denied at 3 s
+# C. slow operator commands on one workload do not hold up another workload's gateway
+def timed(label, *command):
+    def run():
+        begin = time.monotonic()
+        timing[label + "_result"] = guard(*command)
+        timing[label] = round(time.monotonic() - begin, 2)
+    thread = threading.Thread(target=run); thread.start()
+    return thread
+
+def decided(id):
+    return ("GOVERNANCE_DECISION", "GOVERNED_COMMITTED") in [(e["event_type"], e["result"]) for e in events(id)[0]]
+
+timing = {}
 os.unlink("/tmp/guest-go")
 third = launch()
-timing = {}
-def slow():
-    begin = time.monotonic()
-    guard("workload", "create", "--profile", "broker-lab", "--image", "big.qcow2", "--input", "probe.img")
-    timing["create_seconds"] = round(time.monotonic() - begin, 2)
-busy = threading.Thread(target=slow); busy.start()
+busy = timed("create", "workload", "create", "--profile", "broker-lab", "--image", "big.qcow2", "--input", "probe.img")
 time.sleep(.4)
 Path("/tmp/guest-go").write_text("")
-reply = guest_reply(3)
+during_create = guest_reply(3)
+assert busy.is_alive() and decided(third), (during_create, timing)
 busy.join()
-types = [(e["event_type"], e["result"]) for e in events(third)[0]]
-served = ("GOVERNANCE_DECISION", "GOVERNED_COMMITTED") in types
-record("request_behind_slow_operator_command", operator_command_seconds=timing["create_seconds"],
-       guest_waited_seconds=reply["seconds"], guest=reply["reply"], served=served,
-       conclusive=bool(served and timing["create_seconds"] > 3.2))
-guard("workload", "terminate", third); guard("workload", "release", third)
+big = timing["create_result"]["enrollment"]["id"]
 
-# D. removal and purge also clear the controller's decision records
+os.unlink("/tmp/guest-go")
+fourth = launch()
+busy = timed("start", "workload", "start", big)
+time.sleep(.4)
+Path("/tmp/guest-go").write_text("")
+during_start = guest_reply(4)
+assert busy.is_alive() and decided(fourth), (during_start, timing)
+busy.join()
+assert timing["start_result"]["mode"] == "RUNNING", timing
+guest_reply(5)   # the large workload's own guest
+assert min(timing["create"], timing["start"]) > 3.2, timing   # otherwise this showed nothing
+assert max(during_create["seconds"], during_start["seconds"]) < unhindered + .3, (during_create, during_start, unhindered)
+record("gateway_served_during_slow_operator_commands", create_seconds=timing["create"], start_seconds=timing["start"],
+       guest_waited_unhindered=unhindered,
+       guest_waited_during_create=during_create["seconds"], guest_waited_during_start=during_start["seconds"])
+for id in (third, big):
+    guard("workload", "terminate", id); guard("workload", "release", id)
+
+# D. the journal of a workload that is still running is shortened against an export
+evs, exported = events(fourth)
+head = guard("evidence", "verify", str(exported), "--write-checkpoint", "/tmp/head4.json")
+purged = guard("evidence", "purge", fourth, "--checkpoint", "/tmp/head4.json")
+assert purged["events_removed"] == len(evs) - 1 and purged["kept_from"] == evs[-1]["sequence"], purged
+rest, continued = events(fourth)
+assert [e["sequence"] for e in rest] == [evs[-1]["sequence"], evs[-1]["sequence"] + 1], rest
+assert rest[0]["event_hash"] == evs[-1]["event_hash"]
+assert (rest[1]["event_type"], rest[1]["result"]) == ("JOURNAL_PURGED", f"BEFORE:{evs[-1]['sequence']}"), rest[1]
+tied = guard("evidence", "verify", str(continued), "--checkpoint", "/tmp/head4.json")
+assert (tied["coverage"], tied["first_sequence"]) == ("CHECKPOINT_PREFIX", evs[-1]["sequence"]), tied
+assert guard("workload", "status", fourth)["mode"] == "RUNNING"
+record("running_workload_journal_shortened", events_removed=purged["events_removed"], kept_from=purged["kept_from"],
+       continuation=tied["coverage"])
+guard("workload", "terminate", fourth); guard("workload", "release", fourth)
+
+# E. removal and purge also clear the controller's decision records
 guard("workload", "remove", second)
 evs, exported = events(second)
 guard("evidence", "verify", str(exported), "--write-checkpoint", "/tmp/head2.json")
 purged = guard("evidence", "purge", second, "--checkpoint", "/tmp/head2.json")
 assert purged["events_removed"] == len(evs) and purged["controller_records_removed"] >= 3, purged
 record("purge_reaches_the_controller", **purged)
+
+# F. a redemption whose gateway has stopped waiting is not admitted afterwards.
+# strace holds the gateway back half a second before each call to the daemon,
+# which leaves time to stop the daemon between the permit and its redemption.
+os.unlink("/tmp/guest-go")
+fifth = launch()
+gateways = []
+for process in Path("/proc").iterdir():
+    try:
+        if process.name.isdigit() and os.readlink(process / "exe") == GATEWAY: gateways.append(process.name)
+    except OSError:
+        pass
+assert len(gateways) == 1, gateways
+tracer = subprocess.Popen(["strace", "-f", "-qq", "-p", gateways[0], "-e", "trace=connect",
+                           "-e", "inject=connect:delay_enter=500000", "-o", "/tmp/strace.log"])
+time.sleep(1.5)
+assert tracer.poll() is None, "strace could not attach to the gateway (the container needs SYS_PTRACE)"
+journal = sqlite3.connect(str(DATA / "state/guard.sqlite3"), timeout=2)
+Path("/tmp/guest-go").write_text("")
+deadline = time.monotonic() + 15
+while not journal.execute("SELECT 1 FROM events WHERE workload = ? AND body LIKE '%\"PERMIT_ISSUED\"%' LIMIT 1", (fifth,)).fetchall():
+    assert time.monotonic() < deadline, "no permit was issued"
+    time.sleep(.005)
+journal.close()
+daemon.send_signal(signal.SIGSTOP)   # the redemption arrives and waits; the gateway gives up after 8 s
+time.sleep(9.2)                      # past that, and still inside the permit's 10 s
+daemon.send_signal(signal.SIGCONT)
+reply = guest_reply(6)
+tracer.terminate(); tracer.wait()
+types = [e["event_type"] for e in events(fifth)[0]]
+assert "PERMIT_ISSUED" in types and not [t for t in types if t.startswith("EFFECT_")], types
+assert reply["reply"] != {"outcome": "SUCCEEDED"} and reply["seconds"] > 8, reply
+record("abandoned_redemption_not_admitted", guest=reply["reply"], guest_waited_seconds=reply["seconds"],
+       journal=[t for t in types if t in ("GOVERNANCE_DECISION", "PERMIT_ISSUED") or t.startswith("EFFECT_")])
+guard("workload", "terminate", fifth); guard("workload", "release", fifth)
 
 daemon.send_signal(signal.SIGTERM); daemon.wait(); controller.send_signal(signal.SIGTERM)
 print("RESULT", json.dumps({"commit": os.environ.get("GUARD_COMMIT"), "kernel": os.uname().release, "checks": results}))

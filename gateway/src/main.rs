@@ -158,12 +158,12 @@ fn process_request(
             "command": "broker_redeem", "nonce": prepared.nonce, "action": prepared.action,
         }),
     ) {
-        // No answer is not a refusal. The daemon serves one request at a time
-        // and may still apply this redemption after the wait here has ended,
-        // leaving an admitted effect in the journal that was never sent.
-        // Requests are served in order, so this one lands after it and
-        // records the truth; if the redemption was refused there is no
-        // admitted effect and the daemon rejects this, changing nothing.
+        // No answer is not a refusal. The daemon drops a redemption whose
+        // gateway has stopped waiting, but it may have been applying this one
+        // at that moment, which would leave an admitted effect in the journal
+        // that was never sent. This request then waits for it and records the
+        // truth; if there is no admitted effect the daemon rejects this,
+        // changing nothing.
         let _ = rpc::<Value>(
             daemon,
             json!({

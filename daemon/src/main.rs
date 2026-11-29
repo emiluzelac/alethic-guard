@@ -7,7 +7,7 @@ use alethic_guardd::{
     effect::{Action, Outcome},
     emergency::{self, Fences},
     evidence,
-    lifecycle::{Enrolled, LaunchDisks, Lifecycle, Registry, Workload},
+    lifecycle::{Enrolled, LaunchDisks, Lifecycle, Mode, Registry, Workload},
     protocol::{configure, read_frame, write_frame},
     vm::{Libvirt, create_overlay, validate_base_image},
 };
@@ -21,11 +21,14 @@ use std::{
         fd::AsRawFd,
         unix::{
             fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-            net::UnixListener,
+            net::{UnixListener, UnixStream},
         },
     },
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
 };
 use uuid::Uuid;
@@ -193,6 +196,13 @@ impl Config {
     }
 
     fn validate_enrolled(&self, row: &Workload) -> GuardResult<()> {
+        self.validate_installed(row)?;
+        self.validate_contents(row)
+    }
+
+    /// The quick half of `validate_enrolled`: the installed policy and where
+    /// the approved files are. It reads no image.
+    fn validate_installed(&self, row: &Workload) -> GuardResult<()> {
         let a = &row.enrollment;
         let (actual_policy, has_input, broker) = self.policy(&a.profile)?;
         let images = self.data.join("images");
@@ -207,14 +217,27 @@ impl Config {
             || broker != a.broker
             || has_input != a.input.is_some()
             || approved_file(&images, &name(&a.image)?)? != a.image
-            || digest_file(&a.image)? != a.image_digest
         {
             return Err("policy or base image changed since enrollment".into());
         }
         if let Some(input) = &a.input {
-            if approved_file(&images, &name(input)?)? != *input
-                || Some(digest_file(input)?) != a.input_digest
-            {
+            if approved_file(&images, &name(input)?)? != *input {
+                return Err("input image changed since enrollment".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The slow half: it reads every byte of the enrolled images, which takes
+    /// seconds per gigabyte. It uses no daemon state, so a request does it
+    /// before taking the registry lock (see `prepare`).
+    fn validate_contents(&self, row: &Workload) -> GuardResult<()> {
+        let a = &row.enrollment;
+        if digest_file(&a.image)? != a.image_digest {
+            return Err("policy or base image changed since enrollment".into());
+        }
+        if let Some(input) = &a.input {
+            if Some(digest_file(input)?) != a.input_digest {
                 return Err("input image changed since enrollment".into());
             }
         }
@@ -222,11 +245,19 @@ impl Config {
     }
 
     fn overlay(&self, row: &Workload) -> GuardResult<LaunchDisks> {
+        let staged = self.stage(row)?;
+        self.overlay_from(row, staged)
+    }
+
+    /// Verify the enrolled images and publish verified, read-only copies for
+    /// the emulator. The copies are named by digest, so this can be repeated
+    /// and can run for several workloads at once. Like `validate_contents` it
+    /// reads whole images and uses no daemon state.
+    fn stage(&self, row: &Workload) -> GuardResult<Staged> {
         use alethic_guardd::artifact::pin_file;
 
         self.validate_enrolled(row)?;
-        let run = self.data.join("run");
-        let artifacts = run.join("artifacts");
+        let artifacts = self.data.join("run").join("artifacts");
         secure_directory(&artifacts)?;
         let stage = |source: &Path, digest: &str, extension: &str| -> GuardResult<PathBuf> {
             let key = digest
@@ -255,14 +286,135 @@ impl Config {
             (Some(source), Some(digest)) => Some(stage(source, digest, "raw")?),
             _ => return Err("incomplete input provenance".into()),
         };
+        Ok(Staged { base, input })
+    }
+
+    /// Create this launch's private overlay on copies `stage` has verified.
+    fn overlay_from(&self, row: &Workload, staged: Staged) -> GuardResult<LaunchDisks> {
+        self.validate_installed(row)?;
+        let run = self.data.join("run");
         let overlay = run.join(format!("{}-{}.qcow2", row.enrollment.id, row.generation));
-        create_overlay(&overlay, &base)?;
+        create_overlay(&overlay, &staged.base)?;
         Ok(LaunchDisks {
             overlay,
-            base,
-            input,
+            base: staged.base,
+            input: staged.input,
         })
     }
+}
+
+/// Verified launch copies of a workload's images.
+struct Staged {
+    base: PathBuf,
+    input: Option<PathBuf>,
+}
+
+/// The part of a request that reads whole image files, done before the
+/// registry lock is taken so that it holds up nobody else. A gigabyte takes
+/// seconds to hash, and a gateway waits eight seconds for the daemon.
+///
+/// Each result names the enrollment it was computed for. The locked step uses
+/// it only if the workload's enrollment is still that one, and otherwise does
+/// the work itself. A failure is carried along instead of returned, so that it
+/// has the same consequence (for example an automatic containment) as before.
+enum Prepared {
+    Nothing,
+    Enrollment(Box<Enrolled>),
+    Launch(Enrolled, Result<Staged, String>),
+    Artifacts(Enrolled, Result<(), String>),
+}
+
+fn prepare(
+    req: &Request,
+    registry: &Mutex<Registry>,
+    config: &Config,
+    uid: u32,
+) -> GuardResult<Prepared> {
+    if uid != 0 {
+        return Ok(Prepared::Nothing);
+    }
+    let enrolled = |id: Uuid| lock(registry).get(id);
+    let text = |error: Box<dyn std::error::Error>| error.to_string();
+    Ok(match req {
+        Request::Create {
+            profile,
+            image,
+            input,
+        } => {
+            let (policy_digest, has_input, broker) = config.policy(profile)?;
+            if has_input != input.is_some() {
+                return Err(
+                    "the installed policy determines whether an input volume is required".into(),
+                );
+            }
+            let images = config.data.join("images");
+            let image = approved_file(&images, image)?;
+            validate_base_image(&image)?;
+            let input = input
+                .as_deref()
+                .map(|name| approved_file(&images, name))
+                .transpose()?;
+            Prepared::Enrollment(Box::new(Enrolled {
+                id: Uuid::new_v4(),
+                profile: profile.clone(),
+                policy_digest,
+                image_digest: digest_file(&image)?,
+                image,
+                input_digest: input.as_deref().map(digest_file).transpose()?,
+                input,
+                broker,
+            }))
+        }
+        Request::Start { id } => match enrolled(*id)? {
+            Some(row) if row.mode == Mode::Ready => {
+                let staged = config.stage(&row).map_err(text);
+                Prepared::Launch(row.enrollment, staged)
+            }
+            _ => Prepared::Nothing,
+        },
+        Request::Resume { id } => match enrolled(*id)? {
+            Some(row) if row.mode == Mode::Paused => {
+                // Where the files are is checked first: a path that is no
+                // longer an approved regular file must not be read at all.
+                let checked = config.validate_enrolled(&row).map_err(text);
+                Prepared::Artifacts(row.enrollment, checked)
+            }
+            _ => Prepared::Nothing,
+        },
+        Request::Release { id } => match enrolled(*id)? {
+            Some(row) if matches!(row.mode, Mode::Contained | Mode::Terminated) => {
+                // Where the files are is checked first: a path that is no
+                // longer an approved regular file must not be read at all.
+                let checked = config.validate_enrolled(&row).map_err(text);
+                Prepared::Artifacts(row.enrollment, checked)
+            }
+            _ => Prepared::Nothing,
+        },
+        _ => Prepared::Nothing,
+    })
+}
+
+impl Prepared {
+    /// Check a workload's artifacts under the lock, reading the images again
+    /// only if `prepare` did not already do it for this enrollment.
+    fn validate(&self, config: &Config, row: &Workload) -> GuardResult<()> {
+        match self {
+            Prepared::Artifacts(enrollment, checked) if *enrollment == row.enrollment => {
+                config.validate_installed(row)?;
+                checked.clone().map_err(Into::into)
+            }
+            _ => config.validate_enrolled(row),
+        }
+    }
+}
+
+fn lock(registry: &Mutex<Registry>) -> MutexGuard<'_, Registry> {
+    registry.lock().unwrap_or_else(|_| {
+        // A request panicked while it held the registry. Ending the daemon is
+        // the fail-closed answer: the next start stops every enrolled VM.
+        eprintln!("alethic-guardd: registry lock poisoned");
+        std::process::abort()
+    })
 }
 
 /// Delete the private overlay disks left by every launch of one workload.
@@ -418,6 +570,7 @@ fn attach_gateway(
 
 fn handle(
     req: Request,
+    prepared: Prepared,
     registry: &mut Registry,
     config: &Config,
     uid: u32,
@@ -429,33 +582,11 @@ fn handle(
     let vm = Libvirt;
     let mut lifecycle = Lifecycle::new(registry, &vm).with_fences(fences);
     let (result, event) = match req {
-        Request::Create {
-            profile,
-            image,
-            input,
-        } => {
-            let (policy_digest, has_input, broker) = config.policy(&profile)?;
-            if has_input != input.is_some() {
-                return Err(
-                    "the installed policy determines whether an input volume is required".into(),
-                );
-            }
-            let images = config.data.join("images");
-            let image = approved_file(&images, &image)?;
-            validate_base_image(&image)?;
-            let input = input
-                .map(|name| approved_file(&images, &name))
-                .transpose()?;
-            let row = registry.enroll(&Enrolled {
-                id: Uuid::new_v4(),
-                profile,
-                policy_digest,
-                image_digest: digest_file(&image)?,
-                image,
-                input_digest: input.as_deref().map(digest_file).transpose()?,
-                input,
-                broker,
-            })?;
+        Request::Create { .. } => {
+            let Prepared::Enrollment(enrolled) = prepared else {
+                return Err("enrollment was not prepared".into());
+            };
+            let row = registry.enroll(&enrolled)?;
             fences.register(row.enrollment.id)?;
             (
                 json!(row),
@@ -467,7 +598,12 @@ fn handle(
             fences.with_open(id, || Ok(()))?;
             let row = lifecycle.start_guarded(
                 id,
-                |row| config.overlay(row),
+                |row| match prepared {
+                    Prepared::Launch(enrollment, staged) if enrollment == row.enrollment => {
+                        config.overlay_from(row, staged?)
+                    }
+                    _ => config.overlay(row),
+                },
                 || fences.with_open(id, || Ok(())),
             )?;
             attach_gateway(registry, config, &row, fences)?;
@@ -498,7 +634,7 @@ fn handle(
         Request::Resume { id } => {
             lifecycle.status(id)?.ok_or("unmanaged workload")?;
             fences.with_open(id, || Ok(()))?;
-            let row = lifecycle.resume_guarded(id, |row| config.validate_enrolled(row))?;
+            let row = lifecycle.resume_guarded(id, |row| prepared.validate(config, row))?;
             attach_gateway(registry, config, &row, fences)?;
             (json!(row), Some((id, "WORKLOAD_RESUMED", "VERIFIED")))
         }
@@ -537,7 +673,7 @@ fn handle(
         Request::Release { id } => {
             let verified = fences.release(id, || {
                 let row = lifecycle.verify_releasable(id)?;
-                config.validate_enrolled(&row)?;
+                prepared.validate(config, &row)?;
                 Ok(row)
             })?;
             (
@@ -596,7 +732,20 @@ fn handle(
             sequence,
             event_hash,
         } => {
+            let enrolled = registry.get(id)?.is_some();
             let removed = registry.purge_journal(id, sequence, &event_hash)?;
+            if enrolled {
+                eprintln!(
+                    "journal of enrolled workload {id} purged before event {sequence} \
+                     ({event_hash}): {removed} events"
+                );
+                // Its decisions stay with the controller: a permit may be
+                // outstanding, and they are removed with the workload.
+                return Ok(
+                    json!({"id": id, "events_removed": removed, "kept_from": sequence,
+                                 "controller_records_removed": null}),
+                );
+            }
             eprintln!(
                 "journal of removed workload {id} purged: {removed} events, head {event_hash}"
             );
@@ -853,11 +1002,14 @@ fn serve(mut config: Config, collector_path: Option<(&Path, bool)>) -> GuardResu
     fs::set_permissions(&config.socket, fs::Permissions::from_mode(mode))?;
     let cutoff_fences = Arc::clone(&fences);
     thread::spawn(move || emergency::serve(cutoff_listener, &cutoff_fences));
+    let registry = Arc::new(Mutex::new(registry));
+    let config = Arc::new(config);
+    let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         // A failed accept (a client that vanished, a momentary descriptor
         // shortage) concerns one connection. Returning it would end the
         // daemon, and the restart that follows shuts down every enrolled VM.
-        let mut stream = match stream {
+        let stream = match stream {
             Ok(stream) => stream,
             Err(error) => {
                 eprintln!("operator accept failed: {error}");
@@ -865,24 +1017,96 @@ fn serve(mut config: Config, collector_path: Option<(&Path, bool)>) -> GuardResu
                 continue;
             }
         };
-        let request = configure(&stream).and_then(|_| {
-            let peer = peer_credentials(&stream)?;
-            if peer.uid != 0 {
-                let binding = registry.gateway_by_uid(peer.uid)?;
-                registry.require_gateway_process(binding, peer)?;
+        // Each connection gets a thread, so a slow client or a request that
+        // is hashing an image delays nobody. At the limit, and if a thread
+        // cannot be started, connections wait their turn here instead.
+        if active.fetch_add(1, Ordering::SeqCst) < MAX_CONNECTIONS {
+            let (registry, config, fences, counter) = (
+                Arc::clone(&registry),
+                Arc::clone(&config),
+                Arc::clone(&fences),
+                Arc::clone(&active),
+            );
+            let handed = stream.try_clone().and_then(|stream| {
+                thread::Builder::new().spawn(move || {
+                    answer(stream, &registry, &config, &fences);
+                    counter.fetch_sub(1, Ordering::SeqCst);
+                })
+            });
+            match handed {
+                Ok(_) => continue,
+                Err(error) => eprintln!("operator connection thread: {error}"),
             }
-            let request = read_frame(&stream)?;
-            handle(request, &mut registry, &config, peer.uid, &fences)
-        });
-        let envelope = match request {
-            Ok(result) => json!({"ok": true, "result": result}),
-            Err(error) => json!({"ok": false, "error": error.to_string()}),
-        };
-        if let Err(error) = write_frame(&mut stream, &envelope) {
-            eprintln!("operator response failed: {error}");
         }
+        answer(stream, &registry, &config, &fences);
+        active.fetch_sub(1, Ordering::SeqCst);
     }
     Ok(())
+}
+
+const MAX_CONNECTIONS: usize = 64;
+
+/// A request that panics ends the daemon, as it did when requests were served
+/// on the main thread. Carrying on with a thread missing would leave state
+/// half written; a restart stops every enrolled VM and reconciles.
+struct AbortOnPanic;
+
+impl Drop for AbortOnPanic {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            eprintln!("alethic-guardd: a request panicked");
+            std::process::abort();
+        }
+    }
+}
+
+/// True once the client has closed its end and will not read an answer.
+fn hung_up(stream: &UnixStream) -> bool {
+    let mut poll = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLRDHUP,
+        revents: 0,
+    };
+    let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+    ready > 0 && poll.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0
+}
+
+/// Serve one connection: one request, one answer. Only `handle` runs under
+/// the registry lock.
+fn answer(mut stream: UnixStream, registry: &Mutex<Registry>, config: &Config, fences: &Fences) {
+    let _fatal = AbortOnPanic;
+    let request = configure(&stream).and_then(|_| {
+        let peer = peer_credentials(&stream)?;
+        if peer.uid != 0 {
+            let registry = lock(registry);
+            let binding = registry.gateway_by_uid(peer.uid)?;
+            registry.require_gateway_process(binding, peer)?;
+        }
+        let request: Request = read_frame(&stream)?;
+        let prepared = prepare(&request, registry, config, peer.uid)?;
+        let mut registry = lock(registry);
+        if peer.uid != 0 {
+            // Again, now that nothing can change underneath: while this
+            // request waited, its gateway may have been stopped and the
+            // identity handed to the next launch.
+            let binding = registry.gateway_by_uid(peer.uid)?;
+            registry.require_gateway_process(binding, peer)?;
+        }
+        // A gateway that stopped waiting has already told its guest the
+        // request failed. Admitting the effect now would journal one that is
+        // never sent, and its failure report can overtake this request.
+        if matches!(request, Request::BrokerRedeem { .. }) && hung_up(&stream) {
+            return Err("the gateway stopped waiting for this redemption".into());
+        }
+        handle(request, prepared, &mut registry, config, peer.uid, fences)
+    });
+    let envelope = match request {
+        Ok(result) => json!({"ok": true, "result": result}),
+        Err(error) => json!({"ok": false, "error": error.to_string()}),
+    };
+    if let Err(error) = write_frame(&mut stream, &envelope) {
+        eprintln!("operator response failed: {error}");
+    }
 }
 
 fn emulator_uid() -> GuardResult<u32> {

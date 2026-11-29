@@ -126,41 +126,77 @@ pub fn page(conn: &Connection, workload: Uuid, after: u64) -> GuardResult<Vec<Ev
 }
 
 impl crate::lifecycle::Registry {
-    /// Delete the journal of a workload that is no longer enrolled.
+    /// Delete journal events that have been copied out.
     ///
-    /// The caller names the journal's last event. Only someone holding a
-    /// complete export can, so nothing is deleted that was not first copied
-    /// out. A journal is removed whole or not at all: a chain with a missing
-    /// beginning could not be verified. The append-only trigger is lifted
-    /// inside the same transaction and is back before it commits.
+    /// The caller names an event by sequence and hash. Only someone holding
+    /// an export that reaches it can, so nothing is deleted that was not
+    /// first copied out.
+    ///
+    /// For a removed workload the event must be the last one and the whole
+    /// journal goes, with its effect records. For an enrolled workload the
+    /// events before the named one go and the named one stays as the first:
+    /// the chain continues from it, and it ties what is left to the export,
+    /// whose last verified event it is. The purge is itself journaled.
+    ///
+    /// The append-only trigger is lifted inside the same transaction and is
+    /// back before it commits.
     pub fn purge_journal(&mut self, id: Uuid, sequence: u64, event_hash: &str) -> GuardResult<u64> {
-        if self.get(id)?.is_some() {
-            return Err("purge requires a removed workload".into());
-        }
+        let enrolled = self.get(id)?;
         let txn = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let head: Option<(u64, String)> = txn
-            .query_row(
-                "SELECT sequence, hash FROM events WHERE workload = ?1 ORDER BY sequence DESC LIMIT 1",
-                [id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        match head {
-            None => return Err("no journal for this workload".into()),
-            Some((last, hash)) if last == sequence && hash == event_hash => {}
-            Some(_) => {
+        let hash_at = |sequence: u64| -> GuardResult<Option<String>> {
+            Ok(txn
+                .query_row(
+                    "SELECT hash FROM events WHERE workload = ?1 AND sequence = ?2",
+                    params![id.to_string(), sequence],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        };
+        let last: Option<u64> = txn.query_row(
+            "SELECT MAX(sequence) FROM events WHERE workload = ?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )?;
+        let Some(last) = last else {
+            return Err("no journal for this workload".into());
+        };
+        let named = hash_at(sequence)?.is_some_and(|hash| hash == event_hash);
+        let delete = if enrolled.is_some() {
+            if !named {
+                return Err("checkpoint does not name an event of this workload's journal".into());
+            }
+            "DELETE FROM events WHERE workload = ?1 AND sequence < ?2"
+        } else {
+            if !named || sequence != last {
                 return Err("checkpoint is not the head of this workload's journal".into());
             }
-        }
+            "DELETE FROM events WHERE workload = ?1 AND sequence <= ?2"
+        };
         txn.execute_batch("DROP TRIGGER events_no_delete;")?;
-        let removed = txn.execute("DELETE FROM events WHERE workload = ?1", [id.to_string()])?;
-        txn.execute("DELETE FROM effects WHERE workload = ?1", [id.to_string()])?;
+        let removed = txn.execute(delete, params![id.to_string(), sequence])?;
+        if enrolled.is_none() {
+            txn.execute("DELETE FROM effects WHERE workload = ?1", [id.to_string()])?;
+        }
         txn.execute_batch(
             "CREATE TRIGGER events_no_delete BEFORE DELETE ON events
                  BEGIN SELECT RAISE(ABORT, 'journal is append-only'); END;",
         )?;
+        if let Some(row) = enrolled.as_ref().filter(|_| removed > 0) {
+            append(
+                &txn,
+                row,
+                EventFields {
+                    event_type: "JOURNAL_PURGED",
+                    observer: "guardd",
+                    assurance: "HOST_VERIFIED",
+                    request_id: None,
+                    decision_id: None,
+                    result: &format!("BEFORE:{sequence}"),
+                },
+            )?;
+        }
         txn.commit()?;
         Ok(u64::try_from(removed)?)
     }

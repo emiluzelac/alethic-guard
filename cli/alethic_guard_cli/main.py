@@ -93,7 +93,7 @@ def _evidence(args: argparse.Namespace) -> dict:
             "sequence": checkpoint["sequence"], "event_hash": checkpoint["event_hash"],
         })
     if args.verb == "export":
-        sequence = 0
+        sequence = count = 0
         with args.output.open("x", encoding="utf-8") as output:
             while True:
                 records = daemon_call(args.socket, {
@@ -104,7 +104,8 @@ def _evidence(args: argparse.Namespace) -> dict:
                 for record in records:
                     output.write(json.dumps(record, separators=(",", ":")) + "\n")
                 sequence = records[-1]["sequence"]
-        return {"events": sequence, "output": str(args.output)}
+                count += len(records)
+        return {"events": count, "last_sequence": sequence, "output": str(args.output)}
     checkpoint = json.loads(args.checkpoint.read_bytes()) if args.checkpoint else None
     verification = verify_file(args.file, checkpoint)
     if args.write_checkpoint:
@@ -150,7 +151,9 @@ def main(argv: list[str] | None = None) -> int:
     purge = evidence.add_parser("purge")
     purge.add_argument("id", type=uuid.UUID)
     purge.add_argument("--checkpoint", type=Path, required=True,
-                       help="head checkpoint written by 'evidence verify' on a complete export")
+                       help="checkpoint written by 'evidence verify' on an export: the journal's "
+                            "last event for a removed workload; for an enrolled one, the event "
+                            "to keep as the first")
     verify = evidence.add_parser("verify")
     verify.add_argument("file", type=Path)
     verify.add_argument("--checkpoint", type=Path)
